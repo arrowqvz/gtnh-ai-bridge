@@ -1,0 +1,19 @@
+[
+  {
+    "modid": "gtnhaibridge",
+    "name": "GTNH AI Bridge",
+    "description": "Client-side only bridge that exposes a loopback control surface (127.0.0.1:17710) for an external AI decision layer. Never used on a dedicated server.",
+    "version": "${modVersion}",
+    "mcversion": "1.7.10",
+    "url": "",
+    "updateUrl": "",
+    "authorList": [
+      "GTNH AI Takeover"
+    ],
+    "credits": "",
+    "logoFile": "",
+    "screenshots": [],
+    "parent": "",
+    "dependencies": []
+  }
+]

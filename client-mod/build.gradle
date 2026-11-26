@@ -1,0 +1,74 @@
+plugins {
+    id 'java-library'
+    id 'eclipse'
+    // GTNH official RetroFuturaGradle (1.4.x) — Minecraft 1.7.10 / Forge toolchain replacement.
+    id 'com.gtnewhorizons.retrofuturagradle' version '1.4.9'
+}
+
+group = 'com.gtnh.aibridge'
+version = '1.2.0'
+description = 'Client-side only AI takeover bridge for GTNH / Minecraft 1.7.10'
+
+// Gradle itself runs on the locally installed Java 17, while the mod is always compiled
+// (and later run) with a real Java 8 JDK that is auto-resolved by the foojay toolchain resolver.
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(8)
+        vendor = JvmVendorSpec.AZUL
+    }
+}
+
+// RetroFuturaGradle configuration for a pure client side 1.7.10 mod.
+minecraft {
+    mcVersion = '1.7.10'
+    username = 'Developer'
+    // Assertions enabled for the mod package when running runClient / runServer.
+    extraRunJvmArguments.add("-ea:${project.group}")
+}
+
+repositories {
+    mavenCentral()
+    maven {
+        name = 'GTNH Maven'
+        url = uri('https://nexus.gtnewhorizons.com/repository/public/')
+    }
+}
+
+dependencies {
+    // Runtime/compile classpath intentionally empty: the mod only relies on Minecraft / Forge (RFG) and the
+    // Netty 4.0.10.Final + Gson 2.2.4 that already ship with MC 1.7.10.
+
+    // JUnit 4 + Hamcrest are needed by the unit tests only. This sandbox cannot reach Maven Central over HTTPS,
+    // so the copies bundled with the Gradle distribution itself are used when present and the regular Maven
+    // coordinates are the fallback for normal developer machines / CI.
+    def junitJar = file("${gradle.gradleHomeDir}/lib/junit-4.13.2.jar")
+    def hamcrestJar = file("${gradle.gradleHomeDir}/lib/hamcrest-core-1.3.jar")
+    if (junitJar.exists() && hamcrestJar.exists()) {
+        testImplementation files(junitJar, hamcrestJar)
+    } else {
+        testImplementation 'junit:junit:4.13.2'
+    }
+}
+
+// Unit tests exercise the Netty server and the main-thread task queue without starting Minecraft.
+test {
+    useJUnit()
+    testLogging {
+        events 'passed', 'skipped', 'failed'
+        exceptionFormat = 'full'
+    }
+}
+
+// Java 8 bytecode (major version 52) is guaranteed by the Java 8 toolchain above;
+// the encoding is pinned to UTF-8 because the workspace path contains non-ASCII characters.
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+// Inject the Gradle project version into mcmod.info so there is a single source of truth.
+tasks.named('processResources') {
+    inputs.property('version', project.version)
+    filesMatching('mcmod.info') {
+        expand('modVersion': project.version)
+    }
+}

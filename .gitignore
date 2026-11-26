@@ -1,0 +1,57 @@
+# Environment, Secrets & Personal Play State
+.env
+.env.local
+AGENT_MEMORY.md
+
+# Runtime & Screenshot Cache
+runtime/
+ai-brain/runtime/
+
+# Gradle & Minecraft Client Mod
+.gradle/
+build/
+client-mod/.gradle/
+client-mod/build/
+client-mod/run/
+client-mod/out/
+client-mod/bin/
+client-mod/.idea/
+client-mod/*.iml
+client-mod/eclipse/
+client-mod/logs/
+client-mod/*.log
+
+# Local Gradle user home (Gradle 8.x dist + dependency/toolchain cache kept inside the workspace)
+.gradle-home/
+
+# Scratch space for local verification helpers
+.scratch/
+
+# Python AI Brain
+.venv/
+venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+ai-brain/.venv/
+ai-brain/venv/
+ai-brain/__pycache__/
+ai-brain/**/__pycache__/
+ai-brain/*.egg-info/
+ai-brain/.pytest_cache/
+ai-brain/pytest-of-*/
+ai-brain/.coverage
+ai-brain/.mypy_cache/
+ai-brain/.ruff_cache/
+ai-brain/logs/
+ai-brain/build/
+ai-brain/dist/
+
+# Local pip cache kept inside the workspace (PIP_CACHE_DIR)
+.pip-cache/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.log

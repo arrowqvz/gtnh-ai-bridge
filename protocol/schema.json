@@ -1,0 +1,334 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GTNH 1.7.10 AI Takeover Bridge Protocol",
+  "version": "1.2.0",
+  "transport": {
+    "bindAddress": "127.0.0.1",
+    "defaultPort": 17710,
+    "endpoints": {
+      "websocket": "ws://127.0.0.1:17710/ws",
+      "healthHttp": "GET http://127.0.0.1:17710/health",
+      "stateHttp": "GET http://127.0.0.1:17710/state",
+      "questsHttp": "GET http://127.0.0.1:17710/quests",
+      "screenshotHttp": "GET http://127.0.0.1:17710/screenshot"
+    }
+  },
+  "definitions": {
+    "PauseReason": {
+      "type": "string",
+      "enum": [
+        "NONE",
+        "INITIAL_SAFE_DEFAULT",
+        "USER_HOTKEY_F8",
+        "PLAYER_DIED",
+        "DIMENSION_CHANGED",
+        "WORLD_UNLOADED",
+        "DISCONNECTED",
+        "API_PAUSED"
+      ]
+    },
+    "ItemInfo": {
+      "type": "object",
+      "required": ["item", "meta", "count", "displayName"],
+      "properties": {
+        "slot": { "type": "integer" },
+        "item": { "type": "string", "description": "1.7.10 GameRegistry unique id, e.g. gregtech:gt.metatool.01" },
+        "meta": { "type": "integer", "description": "ItemStack itemDamage / metadata" },
+        "count": { "type": "integer" },
+        "displayName": { "type": "string" },
+        "damage": { "type": ["integer", "null"], "description": "Current durability damage (supports GT.ToolStats NBT & vanilla)" },
+        "maxDamage": { "type": ["integer", "null"], "description": "Max durability (supports GT.ToolStats NBT & vanilla)" },
+        "toolMaterial": { "type": ["string", "null"], "description": "Optional GT5 PrimaryMaterial from GT.ToolStats" },
+        "hasNbt": { "type": "boolean" },
+        "isFood": { "type": "boolean", "description": "1.1.0: stack.getItem() instanceof ItemFood" },
+        "foodHeal": { "type": ["integer", "null"], "description": "1.1.0: hunger points restored by the food (ItemFood.getHealAmount), null for non food" }
+      }
+    },
+    "BlockInfo": {
+      "type": "object",
+      "required": ["block", "meta", "displayName", "pos"],
+      "properties": {
+        "block": { "type": "string", "description": "1.7.10 GameRegistry block id, e.g. minecraft:crafting_table" },
+        "meta": { "type": "integer" },
+        "displayName": { "type": "string" },
+        "pos": {
+          "type": "array",
+          "items": { "type": "integer" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "dist": { "type": "number" },
+        "tier": { "type": "integer", "minimum": 0, "maximum": 2, "description": "1.1.0: 0 = interactive, 1 = other (incl. wood / logs), 2 = terrain" },
+        "tierName": { "type": "string", "enum": ["INTERACTIVE", "OTHER", "TERRAIN"] },
+        "isWood": { "type": "boolean", "description": "1.1.0: Block.isWood(world, x, y, z)" },
+        "solid": { "type": "boolean", "description": "1.1.0: block.getMaterial().blocksMovement()" },
+        "signText": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "1.2.0: TileEntitySign text lines when non-empty"
+        }
+      }
+    },
+    "DropInfo": {
+      "type": "object",
+      "required": ["entityId", "pos", "dist", "item"],
+      "description": "1.1.0: an EntityItem within 16 blocks of the player",
+      "properties": {
+        "entityId": { "type": "integer" },
+        "pos": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "dist": { "type": "number" },
+        "item": {
+          "anyOf": [{ "$ref": "#/definitions/ItemInfo" }, { "type": "null" }]
+        }
+      }
+    },
+    "HostileInfo": {
+      "type": "object",
+      "required": ["entityId", "name", "pos", "dist", "health"],
+      "description": "1.1.0: an IMob within 16 blocks of the player",
+      "properties": {
+        "entityId": { "type": "integer" },
+        "name": { "type": "string" },
+        "pos": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "dist": { "type": "number" },
+        "health": { "type": "number" }
+      }
+    },
+    "QuestInfo": {
+      "type": "object",
+      "required": ["id", "isComplete", "isUnlocked", "canClaim"],
+      "description": "1.1.0: one BetterQuesting quest of the client player",
+      "properties": {
+        "id": { "type": "string", "description": "UuidConverter.encodeUuid(questUuid)" },
+        "isComplete": { "type": ["boolean", "null"] },
+        "isUnlocked": { "type": ["boolean", "null"] },
+        "canClaim": { "type": ["boolean", "null"] }
+      }
+    },
+    "QuestProgress": {
+      "type": "object",
+      "required": ["available", "quests"],
+      "description": "1.1.0: answer of get_quests / GET /quests",
+      "properties": {
+        "available": { "type": "boolean", "description": "false when BetterQuesting is absent / not initialised" },
+        "reason": { "type": "string", "description": "diagnostic detail when available = false" },
+        "mod": { "type": "string" },
+        "playerUuid": { "type": "string" },
+        "questCount": { "type": "integer" },
+        "completedCount": { "type": "integer" },
+        "unlockedCount": { "type": "integer" },
+        "claimableCount": { "type": "integer" },
+        "tick": { "type": "integer" },
+        "paused": { "type": "boolean" },
+        "pauseReason": { "$ref": "#/definitions/PauseReason" },
+        "quests": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/QuestInfo" }
+        }
+      }
+    },
+    "PlayerInfo": {
+      "type": "object",
+      "required": ["pos", "yaw", "pitch", "health", "maxHealth", "food", "heldSlot", "onGround", "dimension"],
+      "properties": {
+        "pos": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "motion": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "yaw": { "type": "number" },
+        "pitch": { "type": "number" },
+        "health": { "type": "number" },
+        "maxHealth": { "type": "number" },
+        "food": { "type": "integer" },
+        "saturation": { "type": "number" },
+        "heldSlot": { "type": "integer", "minimum": 0, "maximum": 8 },
+        "onGround": { "type": "boolean" },
+        "isDead": { "type": "boolean" },
+        "dimension": { "type": "integer" },
+        "hurtTime": { "type": "integer", "description": "1.1.0: player.hurtTime (10 = just hit)" },
+        "worldTime": { "type": "integer", "description": "1.1.0: player.worldObj.getWorldTime() % 24000 (0..23999)" }
+      }
+    },
+    "CrosshairInfo": {
+      "type": "object",
+      "required": ["hitType"],
+      "properties": {
+        "hitType": { "type": "string", "enum": ["MISS", "BLOCK", "ENTITY"] },
+        "pos": {
+          "type": "array",
+          "items": { "type": "integer" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "side": { "type": "integer", "minimum": 0, "maximum": 5 },
+        "block": { "type": "string" },
+        "meta": { "type": "integer" },
+        "displayName": { "type": "string" },
+        "entityName": { "type": "string" },
+        "entityId": { "type": "integer" }
+      }
+    },
+    "OpenGuiInfo": {
+      "type": "object",
+      "required": ["isOpen"],
+      "properties": {
+        "isOpen": { "type": "boolean" },
+        "windowId": { "type": ["integer", "null"] },
+        "guiClass": { "type": ["string", "null"] },
+        "screenClass": { "type": ["string", "null"], "description": "1.2.0: active GuiScreen class name" },
+        "containerSlots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["slotNumber", "item"],
+            "properties": {
+              "slotNumber": { "type": "integer" },
+              "slotIndex": { "type": "integer" },
+              "isPlayerInventory": { "type": "boolean" },
+              "item": {
+                "anyOf": [{ "$ref": "#/definitions/ItemInfo" }, { "type": "null" }]
+              }
+            }
+          }
+        }
+      }
+    },
+    "StateSnapshot": {
+      "type": "object",
+      "required": ["inWorld", "tick", "paused", "pauseReason"],
+      "properties": {
+        "inWorld": { "type": "boolean" },
+        "tick": { "type": "integer" },
+        "paused": { "type": "boolean" },
+        "pauseReason": { "$ref": "#/definitions/PauseReason" },
+        "activeAction": { "type": ["string", "null"] },
+        "player": { "$ref": "#/definitions/PlayerInfo" },
+        "crosshair": { "$ref": "#/definitions/CrosshairInfo" },
+        "nearbyBlocks": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/BlockInfo" }
+        },
+        "nearbyDrops": {
+          "type": "array",
+          "description": "1.1.0: EntityItem drops within 16 blocks of the player",
+          "items": { "$ref": "#/definitions/DropInfo" }
+        },
+        "nearbyHostiles": {
+          "type": "array",
+          "description": "1.1.0: IMob hostiles within 16 blocks of the player",
+          "items": { "$ref": "#/definitions/HostileInfo" }
+        },
+        "inventory": {
+          "type": "object",
+          "properties": {
+            "cursorItem": {
+              "anyOf": [{ "$ref": "#/definitions/ItemInfo" }, { "type": "null" }]
+            },
+            "slots": {
+              "type": "array",
+              "items": { "$ref": "#/definitions/ItemInfo" }
+            }
+          }
+        },
+        "openGui": { "$ref": "#/definitions/OpenGuiInfo" }
+      }
+    }
+  },
+  "messages": {
+    "clientToServer": {
+      "type": "object",
+      "required": ["type", "reqId", "cmd"],
+      "properties": {
+        "type": { "const": "request" },
+        "reqId": { "type": "string" },
+        "cmd": {
+          "type": "string",
+          "enum": ["ping", "get_state", "get_quests", "set_paused", "action"]
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "look_at",
+            "move_step",
+            "select_hotbar",
+            "mine_block",
+            "interact_block",
+            "use_item",
+            "window_click",
+            "window_click_batch",
+            "open_inventory",
+            "close_gui",
+            "screenshot",
+            "stop_all"
+          ]
+        },
+        "params": { "type": "object" }
+      }
+    },
+    "serverToClientResponse": {
+      "type": "object",
+      "required": ["type", "reqId", "ok", "paused", "pauseReason"],
+      "properties": {
+        "type": { "const": "response" },
+        "reqId": { "type": "string" },
+        "ok": { "type": "boolean" },
+        "paused": { "type": "boolean" },
+        "pauseReason": { "$ref": "#/definitions/PauseReason" },
+        "error": {
+          "type": "object",
+          "required": ["code", "message"],
+          "properties": {
+            "code": {
+              "type": "string",
+              "enum": [
+                "AI_PAUSED",
+                "NOT_IN_WORLD",
+                "INVALID_REQUEST",
+                "UNKNOWN_COMMAND",
+                "ACTION_ABORTED",
+                "ACTION_TIMEOUT",
+                "OUT_OF_REACH",
+                "EXECUTION_ERROR"
+              ]
+            },
+            "message": { "type": "string" }
+          }
+        },
+        "data": { "type": "object" }
+      }
+    },
+    "serverToClientEvent": {
+      "type": "object",
+      "required": ["type", "event", "paused", "pauseReason", "tick"],
+      "properties": {
+        "type": { "const": "event" },
+        "event": {
+          "type": "string",
+          "enum": ["MANUAL_OVERRIDE_CHANGED", "SAFETY_AUTO_PAUSED", "BRIDGE_HELLO"]
+        },
+        "paused": { "type": "boolean" },
+        "pauseReason": { "$ref": "#/definitions/PauseReason" },
+        "detail": { "type": "string" },
+        "tick": { "type": "integer" }
+      }
+    }
+  }
+}

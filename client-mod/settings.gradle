@@ -1,0 +1,22 @@
+pluginManagement {
+    repositories {
+        maven {
+            name = 'GTNH Maven'
+            url = uri('https://nexus.gtnewhorizons.com/repository/public/')
+            mavenContent {
+                includeGroupByRegex('com\\.gtnewhorizons\\..+')
+                includeGroup('com.gtnewhorizons')
+            }
+        }
+        gradlePluginPortal()
+        mavenCentral()
+        mavenLocal()
+    }
+}
+
+plugins {
+    // Automatic JDK provisioning: resolves/downloads a Java 8 JDK for the compile/run toolchain.
+    id 'org.gradle.toolchains.foojay-resolver-convention' version '0.7.0'
+}
+
+rootProject.name = 'gtnh-ai-bridge-client'

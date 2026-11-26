@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gtnh-ai-brain"
+version = "0.1.0"
+description = "Off-board DeepSeek decision layer for the GTNH 1.7.10 AI takeover bridge"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "GTNH AI Bridge" }]
+keywords = ["gtnh", "minecraft", "forge", "deepseek", "llm", "agent"]
+classifiers = [
+    "Programming Language :: Python :: 3.12",
+    "Private :: Do Not Upload",
+]
+dependencies = [
+    "openai>=1.40",
+    "websockets>=12",
+    "pydantic>=2.7",
+    "python-dotenv>=1.0",
+    "rich>=13.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+ai-brain = "main:cli"
+
+[tool.setuptools]
+packages = ["brain"]
+py-modules = ["main", "skills_cli", "quest_cli"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q --strict-markers"
+filterwarnings = [
+    "error::DeprecationWarning:pytest.*",
+]
