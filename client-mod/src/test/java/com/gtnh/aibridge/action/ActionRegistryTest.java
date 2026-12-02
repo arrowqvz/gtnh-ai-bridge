@@ -50,7 +50,11 @@ public class ActionRegistryTest {
                         "window_click_batch",
                         "open_inventory",
                         "close_gui",
-                        "screenshot"),
+                        "screenshot",
+                        "gui_click",
+                        "attack_entity",
+                        "quest_action",
+                        "send_chat"),
                 ActionRegistry.IMPLEMENTED_ACTIONS);
     }
 
@@ -123,6 +127,24 @@ public class ActionRegistryTest {
         ITickAction shot = ActionRegistry.create("screenshot", new JsonObject(), host);
         assertTrue(shot instanceof ScreenshotAction);
         assertEquals("screenshot", shot.name());
+
+        ITickAction guiClick = ActionRegistry.create("gui_click", paramsWith("x", 10, "y", 20), host);
+        assertTrue(guiClick instanceof GuiClickAction);
+        assertEquals("gui_click", guiClick.name());
+
+        ITickAction attack = ActionRegistry.create("attack_entity", new JsonObject(), host);
+        assertTrue(attack instanceof AttackEntityAction);
+        assertEquals("attack_entity", attack.name());
+
+        JsonObject questParams = paramsWith("op", "claim");
+        questParams.addProperty("questId", "AAAAAAAAAAAAAAAAAAAAAA==");
+        ITickAction quest = ActionRegistry.create("quest_action", questParams, host);
+        assertTrue(quest instanceof QuestAction);
+        assertEquals("quest_action", quest.name());
+
+        ITickAction chat = ActionRegistry.create("send_chat", paramsWith("message", "/home"), host);
+        assertTrue(chat instanceof SendChatAction);
+        assertEquals("send_chat", chat.name());
     }
 
     @Test

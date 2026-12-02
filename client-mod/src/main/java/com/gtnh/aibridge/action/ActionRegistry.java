@@ -47,7 +47,11 @@ public final class ActionRegistry implements ActionFactory {
                     WindowClickBatchAction.NAME,
                     OpenInventoryAction.NAME,
                     CloseGuiAction.NAME,
-                    ScreenshotAction.NAME));
+                    ScreenshotAction.NAME,
+                    GuiClickAction.NAME,
+                    AttackEntityAction.NAME,
+                    QuestAction.NAME,
+                    SendChatAction.NAME));
 
     private final Minecraft mc;
 
@@ -119,6 +123,18 @@ public final class ActionRegistry implements ActionFactory {
         }
         if (ScreenshotAction.NAME.equals(name)) {
             return new ScreenshotAction(host, params);
+        }
+        if (GuiClickAction.NAME.equals(name)) {
+            return new GuiClickAction(host, params);
+        }
+        if (AttackEntityAction.NAME.equals(name)) {
+            return new AttackEntityAction(host, params);
+        }
+        if (QuestAction.NAME.equals(name)) {
+            return new QuestAction(host, params);
+        }
+        if (SendChatAction.NAME.equals(name)) {
+            return new SendChatAction(host, params);
         }
         return null;
     }

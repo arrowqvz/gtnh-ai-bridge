@@ -53,6 +53,13 @@ public interface ActionHost {
      */
     boolean isInWorld();
 
+    /**
+     * @return {@code true} when the client player is currently in water (or liquid) and should float while moving
+     */
+    default boolean isInWater() {
+        return false;
+    }
+
     // ------------------------------------------------------------------
     // Player pose (eye origin, §5.2)
     // ------------------------------------------------------------------
@@ -263,7 +270,7 @@ public interface ActionHost {
      *
      * @param windowId container window id (must match the open container, see {@link #currentWindowId()})
      * @param slot slot number, or {@code -999} to click outside the GUI
-     * @param button mouse button, {@code 0..2}
+     * @param button mouse button ({@code 0..2}) or hotbar swap index ({@code 0..8})
      * @param mode click mode, {@code 0..6} (shift / number key / drop / ...)
      */
     void windowClick(int windowId, int slot, int button, int mode);
@@ -338,5 +345,66 @@ public interface ActionHost {
      */
     default void cancelScreenshot(String captureId) {
         // default no-op
+    }
+
+    // ------------------------------------------------------------------
+    // Generic GUI click, entity combat & BetterQuesting actions (1.3.0)
+    // ------------------------------------------------------------------
+
+    /**
+     * Dispatches a generic mouse click or key press to the open {@code GuiScreen}.
+     *
+     * @param x X coordinate (pixel or normalized {@code 0..1})
+     * @param y Y coordinate (pixel or normalized {@code 0..1})
+     * @param normalized whether {@code x}/{@code y} are normalized fractions of scaled screen size
+     * @param button mouse button ({@code 0..2})
+     * @param keyCode optional LWJGL key code
+     * @param keyChar optional typed character
+     * @return metadata payload describing the dispatched input
+     */
+    default JsonObject guiClick(
+            double x,
+            double y,
+            boolean normalized,
+            int button,
+            Integer keyCode,
+            Character keyChar) {
+        throw com.gtnh.aibridge.core.ActionFailureException.executionError("gui_click is not supported by this host");
+    }
+
+    /**
+     * Aims at and attacks an entity within {@code maxRange}.
+     *
+     * @param entityId optional entity id; {@code null} picks crosshair entity or nearest hostile
+     * @param maxRange maximum attack range
+     * @return combat metadata payload
+     */
+    default JsonObject attackEntity(Integer entityId, double maxRange) {
+        throw com.gtnh.aibridge.core.ActionFailureException
+                .executionError("attack_entity is not supported by this host");
+    }
+
+    /**
+     * Dispatches a BetterQuesting {@code checkbox}, {@code claim} or {@code detect} packet.
+     *
+     * @param op operation ({@code checkbox}, {@code claim}, {@code detect})
+     * @param questId quest UUID string
+     * @param taskIndex task index for {@code checkbox}
+     * @return quest action metadata payload
+     */
+    default JsonObject questAction(String op, String questId, int taskIndex) {
+        throw com.gtnh.aibridge.core.ActionFailureException
+                .executionError("quest_action is not supported by this host");
+    }
+
+    /**
+     * Dispatches a controlled chat message or slash command on the client thread (1.3.2).
+     *
+     * @param message validated non-empty chat line or slash command
+     * @return dispatch metadata payload
+     */
+    default JsonObject sendChatMessage(String message) {
+        throw com.gtnh.aibridge.core.ActionFailureException
+                .executionError("send_chat is not supported by this host");
     }
 }

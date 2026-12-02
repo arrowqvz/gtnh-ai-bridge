@@ -84,8 +84,14 @@ public final class WsProtocolHandler extends SimpleChannelInboundHandler<Object>
     public static final String STATE_PATH = "/state";
     /** Quest progress endpoint path (1.1.0). */
     public static final String QUESTS_PATH = "/quests";
+    /** NEI recipe lookup endpoint path (1.3.2). */
+    public static final String RECIPES_PATH = "/recipes";
     /** Screenshot capture endpoint path (1.2.0). */
     public static final String SCREENSHOT_PATH = "/screenshot";
+    /** Pending in-game /ai triggers endpoint path (1.3.0). */
+    public static final String TRIGGERS_PATH = "/triggers";
+    /** Machine/agent readable help endpoint path (1.3.0). */
+    public static final String HELP_PATH = "/help";
 
     /** Netty 4.0.10 attribute key (one handshaker per connection; 4.0.x uses the public constructor). */
     @SuppressWarnings("unchecked")
@@ -164,7 +170,8 @@ public final class WsProtocolHandler extends SimpleChannelInboundHandler<Object>
             sendJson(ctx, HttpResponseStatus.BAD_REQUEST, errorBody("malformed HTTP request"));
             return;
         }
-        String path = new QueryStringDecoder(request.getUri()).path();
+        QueryStringDecoder decoder = new QueryStringDecoder(request.getUri());
+        String path = decoder.path();
 
         if (WEBSOCKET_PATH.equals(path)) {
             handleWebSocketHandshake(ctx, request);
@@ -182,8 +189,20 @@ public final class WsProtocolHandler extends SimpleChannelInboundHandler<Object>
             handleQuests(ctx);
             return;
         }
+        if (RECIPES_PATH.equals(path)) {
+            handleRecipes(ctx, decoder);
+            return;
+        }
         if (SCREENSHOT_PATH.equals(path)) {
-            handleScreenshot(ctx);
+            handleScreenshot(ctx, decoder);
+            return;
+        }
+        if (TRIGGERS_PATH.equals(path)) {
+            handleTriggers(ctx, decoder);
+            return;
+        }
+        if (HELP_PATH.equals(path)) {
+            handleHelp(ctx);
             return;
         }
         if ("/".equals(path) || "".equals(path)) {
@@ -247,7 +266,10 @@ public final class WsProtocolHandler extends SimpleChannelInboundHandler<Object>
         transport.addProperty("healthHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + HEALTH_PATH);
         transport.addProperty("stateHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + STATE_PATH);
         transport.addProperty("questsHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + QUESTS_PATH);
+        transport.addProperty("recipesHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + RECIPES_PATH);
         transport.addProperty("screenshotHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + SCREENSHOT_PATH);
+        transport.addProperty("triggersHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + TRIGGERS_PATH);
+        transport.addProperty("helpHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + HELP_PATH);
         body.add("transport", transport);
 
         body.addProperty("paused", BridgeJson.getBoolean(ping, "paused", true));
@@ -300,13 +322,42 @@ public final class WsProtocolHandler extends SimpleChannelInboundHandler<Object>
         });
     }
 
-    private void handleScreenshot(final ChannelHandlerContext ctx) {
+    private void handleRecipes(final ChannelHandlerContext ctx, final QueryStringDecoder decoder) {
+        final String query = firstQueryParam(decoder, "query");
+        final String mode = firstQueryParam(decoder, "mode");
+        final String handler = firstQueryParam(decoder, "handler");
+        final String rawMax = firstQueryParam(decoder, "maxRecipes");
+        final String rawMeta = firstQueryParam(decoder, "meta");
         runOnDispatchThread(new Runnable() {
 
             @Override
             public void run() {
-                JsonObject req = buildRequest("http-screenshot", MainThreadTaskQueue.CMD_ACTION);
-                req.addProperty("action", MainThreadTaskQueue.ACTION_SCREENSHOT);
+                JsonObject req = buildRequest("http-recipes", MainThreadTaskQueue.CMD_GET_RECIPES);
+                JsonObject params = BridgeJson.object();
+                if (query != null) {
+                    params.addProperty("query", query);
+                }
+                if (mode != null && !mode.isEmpty()) {
+                    params.addProperty("mode", mode);
+                }
+                if (handler != null && !handler.isEmpty()) {
+                    params.addProperty("handler", handler);
+                }
+                if (rawMax != null && !rawMax.isEmpty()) {
+                    try {
+                        params.addProperty("maxRecipes", Integer.parseInt(rawMax));
+                    } catch (NumberFormatException ignored) {
+                        // ignore invalid integer
+                    }
+                }
+                if (rawMeta != null && !rawMeta.isEmpty()) {
+                    try {
+                        params.addProperty("meta", Integer.parseInt(rawMeta));
+                    } catch (NumberFormatException ignored) {
+                        // ignore invalid integer
+                    }
+                }
+                req.add("params", params);
                 JsonObject response = executeRequest(req);
                 JsonObject data = BridgeJson.getObject(response, "data");
                 if (data != null) {
@@ -318,6 +369,102 @@ public final class WsProtocolHandler extends SimpleChannelInboundHandler<Object>
         });
     }
 
+    private void handleScreenshot(final ChannelHandlerContext ctx, final QueryStringDecoder decoder) {
+        final String outputPath = firstQueryParam(decoder, "outputPath");
+        final String rawMaxDim = firstQueryParam(decoder, "maxDimension");
+        runOnDispatchThread(new Runnable() {
+
+            @Override
+            public void run() {
+                JsonObject req = buildRequest("http-screenshot", MainThreadTaskQueue.CMD_ACTION);
+                req.addProperty("action", MainThreadTaskQueue.ACTION_SCREENSHOT);
+                JsonObject params = BridgeJson.object();
+                if (outputPath != null && !outputPath.isEmpty()) {
+                    params.addProperty("outputPath", outputPath);
+                }
+                if (rawMaxDim != null && !rawMaxDim.isEmpty()) {
+                    try {
+                        params.addProperty("maxDimension", Integer.parseInt(rawMaxDim));
+                    } catch (NumberFormatException ignored) {
+                        // let ScreenshotAction validate/default
+                    }
+                }
+                if (params.entrySet().size() > 0) {
+                    req.add("params", params);
+                }
+                JsonObject response = executeRequest(req);
+                JsonObject data = BridgeJson.getObject(response, "data");
+                if (data != null) {
+                    sendJson(ctx, HttpResponseStatus.OK, data);
+                } else {
+                    sendJson(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE, response);
+                }
+            }
+        });
+    }
+
+    private void handleTriggers(final ChannelHandlerContext ctx, final QueryStringDecoder decoder) {
+        final boolean ack = "true".equalsIgnoreCase(firstQueryParam(decoder, "ack"));
+        runOnDispatchThread(new Runnable() {
+
+            @Override
+            public void run() {
+                JsonObject req = buildRequest("http-triggers", MainThreadTaskQueue.CMD_GET_TRIGGERS);
+                if (ack) {
+                    JsonObject params = BridgeJson.object();
+                    params.addProperty("ack", true);
+                    req.add("params", params);
+                }
+                JsonObject response = executeRequest(req);
+                JsonObject data = BridgeJson.getObject(response, "data");
+                if (data != null) {
+                    sendJson(ctx, HttpResponseStatus.OK, data);
+                } else {
+                    sendJson(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE, response);
+                }
+            }
+        });
+    }
+
+    private void handleHelp(ChannelHandlerContext ctx) {
+        JsonObject body = BridgeJson.object();
+        body.addProperty("mod", GtnhAiBridgeMod.MODID);
+        body.addProperty("version", GtnhAiBridgeMod.VERSION);
+        body.addProperty("note", "Pure client-side loopback bridge. Press F8 in-game to emergency pause/resume.");
+        com.google.gson.JsonArray actions = BridgeJson.array();
+        for (String name : com.gtnh.aibridge.action.ActionRegistry.IMPLEMENTED_ACTIONS) {
+            actions.add(BridgeJson.primitive(name));
+        }
+        actions.add(BridgeJson.primitive(MainThreadTaskQueue.ACTION_STOP_ALL));
+        body.add("actions", actions);
+        com.google.gson.JsonArray commands = BridgeJson.array();
+        commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_PING));
+        commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_GET_STATE));
+        commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_GET_QUESTS));
+        commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_GET_RECIPES));
+        commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_GET_TRIGGERS));
+        commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_ACK_TRIGGERS));
+        commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_SET_PAUSED));
+        commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_ACTION));
+        body.add("commands", commands);
+        com.google.gson.JsonArray inGame = BridgeJson.array();
+        inGame.add(BridgeJson.primitive("/ai status"));
+        inGame.add(BridgeJson.primitive("/ai pause"));
+        inGame.add(BridgeJson.primitive("/ai resume"));
+        inGame.add(BridgeJson.primitive("/ai help"));
+        inGame.add(BridgeJson.primitive("/ai <task instruction>"));
+        body.add("inGameCommands", inGame);
+        sendJson(ctx, HttpResponseStatus.OK, body);
+    }
+
+    private static String firstQueryParam(QueryStringDecoder decoder, String key) {
+        if (decoder == null || decoder.parameters() == null) {
+            return null;
+        }
+        java.util.List<String> values = decoder.parameters().get(key);
+        return (values == null || values.isEmpty()) ? null : values.get(0);
+    }
+
     private void handleIndex(ChannelHandlerContext ctx) {
         JsonObject body = BridgeJson.object();
         body.addProperty("mod", GtnhAiBridgeMod.MODID);
@@ -327,7 +474,10 @@ public final class WsProtocolHandler extends SimpleChannelInboundHandler<Object>
         body.addProperty("health", "GET http://" + LocalNettyServer.HOST + ":" + port + HEALTH_PATH);
         body.addProperty("state", "GET http://" + LocalNettyServer.HOST + ":" + port + STATE_PATH);
         body.addProperty("quests", "GET http://" + LocalNettyServer.HOST + ":" + port + QUESTS_PATH);
+        body.addProperty("recipes", "GET http://" + LocalNettyServer.HOST + ":" + port + RECIPES_PATH);
         body.addProperty("screenshot", "GET http://" + LocalNettyServer.HOST + ":" + port + SCREENSHOT_PATH);
+        body.addProperty("triggers", "GET http://" + LocalNettyServer.HOST + ":" + port + TRIGGERS_PATH);
+        body.addProperty("help", "GET http://" + LocalNettyServer.HOST + ":" + port + HELP_PATH);
         sendJson(ctx, HttpResponseStatus.OK, body);
     }
 
@@ -351,6 +501,7 @@ public final class WsProtocolHandler extends SimpleChannelInboundHandler<Object>
         response.headers().set(HttpHeaders.Names.CONTENT_TYPE, "application/json; charset=UTF-8");
         response.headers().set(HttpHeaders.Names.CONTENT_LENGTH, Integer.valueOf(content.readableBytes()));
         response.headers().set(HttpHeaders.Names.CONNECTION, HttpHeaders.Values.CLOSE);
+        response.headers().set(HttpHeaders.Names.CACHE_CONTROL, "no-store, no-cache, must-revalidate");
         ChannelFuture future = ctx.writeAndFlush(response);
         future.addListener(ChannelFutureListener.CLOSE);
     }

@@ -286,6 +286,19 @@ public class MainThreadTaskQueueTest {
         assertTrue(BridgeJson.getBoolean(req.await(0L), "ok", false));
     }
 
+    @Test
+    public void getTriggersAndAckTriggersWorkWhilePaused() throws Exception {
+        context.triggerCount = 2;
+        JsonObject getResp = run(request("get_triggers", null, null));
+        assertTrue(BridgeJson.getBoolean(getResp, "ok", false));
+        assertEquals(2, BridgeJson.getInt(BridgeJson.getObject(getResp, "data"), "count", -1));
+
+        JsonObject ackResp = run(request("ack_triggers", null, null));
+        assertTrue(BridgeJson.getBoolean(ackResp, "ok", false));
+        assertEquals(0, BridgeJson.getInt(BridgeJson.getObject(ackResp, "data"), "count", -1));
+        assertEquals(0, context.triggerCount);
+    }
+
     // ------------------------------------------------------------------
     // helpers
     // ------------------------------------------------------------------
@@ -323,6 +336,21 @@ public class MainThreadTaskQueueTest {
         private String pauseFailure;
         private String lastFactoryCall;
         private FakeAction nextAction;
+        private int triggerCount;
+
+        @Override
+        public JsonObject getTriggersJson() {
+            JsonObject doc = BridgeJson.object();
+            doc.addProperty("count", triggerCount);
+            doc.add("triggers", BridgeJson.array());
+            return doc;
+        }
+
+        @Override
+        public JsonObject ackTriggersJson(Long upToId) {
+            triggerCount = 0;
+            return getTriggersJson();
+        }
 
         @Override
         public boolean isInWorld() {

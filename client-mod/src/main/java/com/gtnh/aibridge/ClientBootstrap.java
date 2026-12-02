@@ -6,9 +6,11 @@ import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.settings.KeyBinding;
+import net.minecraftforge.client.ClientCommandHandler;
 import net.minecraftforge.common.MinecraftForge;
 
 import com.gtnh.aibridge.action.ActionRegistry;
+import com.gtnh.aibridge.core.AiBridgeClientCommand;
 import com.gtnh.aibridge.core.AiStateController;
 import com.gtnh.aibridge.server.AiRequestRouter;
 import com.gtnh.aibridge.server.LocalNettyServer;
@@ -77,6 +79,12 @@ public final class ClientBootstrap {
         controller = new AiStateController(toggleKey);
         controller.setActionFactory(new ActionRegistry(Minecraft.getMinecraft()));
         controller.register();
+        try {
+            ClientCommandHandler.instance.registerCommand(new AiBridgeClientCommand(controller));
+            GtnhAiBridgeMod.LOGGER.info("[GTNH-AI] registered client command /ai");
+        } catch (Throwable throwable) {
+            GtnhAiBridgeMod.LOGGER.warn("[GTNH-AI] failed to register /ai command: {}", throwable.toString());
+        }
 
         server = new LocalNettyServer(
                 new AiRequestRouter(controller.getTaskQueue(), REQUEST_TIMEOUT_MILLIS));

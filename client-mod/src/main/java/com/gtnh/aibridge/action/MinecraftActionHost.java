@@ -1,17 +1,24 @@
 package com.gtnh.aibridge.action;
 
 import com.google.gson.JsonObject;
+import com.gtnh.aibridge.core.ActionFailureException;
+import com.gtnh.aibridge.core.BridgeJson;
 import com.gtnh.aibridge.core.FramebufferCapturer;
 import com.gtnh.aibridge.core.InventoryScanner;
 import com.gtnh.aibridge.core.MiningStateGuard;
+import com.gtnh.aibridge.core.QuestActionHelper;
 import com.gtnh.aibridge.core.WorldScanner;
 
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.gui.ScaledResolution;
 import net.minecraft.client.gui.inventory.GuiContainer;
 import net.minecraft.client.settings.KeyBinding;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.monster.IMob;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.inventory.Container;
 import net.minecraft.inventory.Slot;
@@ -60,6 +67,12 @@ public final class MinecraftActionHost implements ActionHost {
     @Override
     public boolean isInWorld() {
         return this.mc.thePlayer != null && this.mc.theWorld != null;
+    }
+
+    @Override
+    public boolean isInWater() {
+        EntityPlayer player = this.mc.thePlayer;
+        return player != null && (player.isInWater() || player.handleLavaMovement());
     }
 
     @Override
@@ -507,6 +520,190 @@ public final class MinecraftActionHost implements ActionHost {
     @Override
     public void cancelScreenshot(String captureId) {
         FramebufferCapturer.INSTANCE.cancel(captureId);
+    }
+
+    @Override
+    public JsonObject guiClick(
+            double x,
+            double y,
+            boolean normalized,
+            int button,
+            Integer keyCode,
+            Character keyChar) {
+        GuiScreen screen = this.mc.currentScreen;
+        if (screen == null) {
+            throw ActionFailureException.executionError("no GUI screen is open");
+        }
+        ScaledResolution scaled = new ScaledResolution(this.mc, this.mc.displayWidth, this.mc.displayHeight);
+        int screenWidth = screen.width > 0 ? screen.width : scaled.getScaledWidth();
+        int screenHeight = screen.height > 0 ? screen.height : scaled.getScaledHeight();
+
+        JsonObject out = BridgeJson.object();
+        out.addProperty("screenClass", screen.getClass().getName());
+        out.addProperty("screenWidth", screenWidth);
+        out.addProperty("screenHeight", screenHeight);
+
+        if (keyCode != null || keyChar != null) {
+            char typed = keyChar != null ? keyChar.charValue() : '\0';
+            int code = keyCode != null ? keyCode.intValue() : 0;
+            invokeGuiMethod(screen, "keyTyped", "func_73869_a",
+                    new Class<?>[] { char.class, int.class },
+                    new Object[] { Character.valueOf(typed), Integer.valueOf(code) });
+            out.addProperty("mode", "key");
+            out.addProperty("keyCode", code);
+            return out;
+        }
+
+        int px = normalized ? (int) Math.round(x * screenWidth) : (int) Math.round(x);
+        int py = normalized ? (int) Math.round(y * screenHeight) : (int) Math.round(y);
+        px = Math.max(0, Math.min(px, Math.max(0, screenWidth - 1)));
+        py = Math.max(0, Math.min(py, Math.max(0, screenHeight - 1)));
+
+        invokeGuiMethod(screen, "mouseClicked", "func_73864_a",
+                new Class<?>[] { int.class, int.class, int.class },
+                new Object[] { Integer.valueOf(px), Integer.valueOf(py), Integer.valueOf(button) });
+        invokeGuiMethod(screen, "mouseMovedOrUp", "func_146286_b",
+                new Class<?>[] { int.class, int.class, int.class },
+                new Object[] { Integer.valueOf(px), Integer.valueOf(py), Integer.valueOf(button) });
+
+        out.addProperty("mode", "mouse");
+        out.addProperty("x", px);
+        out.addProperty("y", py);
+        out.addProperty("button", button);
+        out.addProperty("normalized", normalized);
+        return out;
+    }
+
+    private static void invokeGuiMethod(
+            GuiScreen screen,
+            String mcpName,
+            String srgName,
+            Class<?>[] paramTypes,
+            Object[] args) {
+        Class<?> current = screen.getClass();
+        while (current != null && current != Object.class) {
+            for (String candidateName : new String[] { mcpName, srgName }) {
+                try {
+                    java.lang.reflect.Method method = current.getDeclaredMethod(candidateName, paramTypes);
+                    method.setAccessible(true);
+                    method.invoke(screen, args);
+                    return;
+                } catch (NoSuchMethodException ignored) {
+                    // try parent class / alternate mapping
+                } catch (Throwable throwable) {
+                    Throwable cause = throwable.getCause() != null ? throwable.getCause() : throwable;
+                    throw ActionFailureException.executionError("GUI dispatch failed: " + cause);
+                }
+            }
+            current = current.getSuperclass();
+        }
+        throw ActionFailureException.executionError("GuiScreen method " + mcpName + " not found");
+    }
+
+    @Override
+    public JsonObject attackEntity(Integer entityId, double maxRange) {
+        EntityPlayer player = this.mc.thePlayer;
+        World world = this.mc.theWorld;
+        if (player == null || world == null || this.mc.playerController == null) {
+            throw ActionFailureException.executionError("player/world is not available");
+        }
+        Entity target = resolveTargetEntity(player, world, entityId, maxRange);
+        if (target == null) {
+            throw ActionFailureException.executionError("no target entity found within range");
+        }
+        double dx = target.posX - eyeX();
+        double dy = (target.posY + target.height * 0.5D) - eyeY();
+        double dz = target.posZ - eyeZ();
+        double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (dist > maxRange) {
+            throw ActionFailureException.outOfReach("entity is out of attack range (" + dist + " > " + maxRange + ")");
+        }
+        float yaw = LookMath.yawTo(dx, dz);
+        if (Float.isNaN(yaw)) {
+            yaw = yaw();
+        }
+        setRotation(LookMath.wrapAngleTo180(yaw), LookMath.pitchTo(dx, dy, dz));
+        this.mc.playerController.attackEntity(player, target);
+        player.swingItem();
+
+        JsonObject out = BridgeJson.object();
+        out.addProperty("entityId", target.getEntityId());
+        out.addProperty("entityName", target.getCommandSenderName());
+        out.addProperty("distance", Math.round(dist * 100.0D) / 100.0D);
+        if (target instanceof EntityLivingBase) {
+            out.addProperty("remainingHealth", ((EntityLivingBase) target).getHealth());
+        }
+        return out;
+    }
+
+    private Entity resolveTargetEntity(EntityPlayer player, World world, Integer entityId, double maxRange) {
+        if (entityId != null) {
+            return world.getEntityByID(entityId.intValue());
+        }
+        MovingObjectPosition hit = this.mc.objectMouseOver;
+        if (hit != null && hit.typeOfHit == MovingObjectPosition.MovingObjectType.ENTITY && hit.entityHit != null
+                && hit.entityHit != player) {
+            return hit.entityHit;
+        }
+        Entity best = null;
+        double bestDist = maxRange + 0.01D;
+        boolean bestHostile = false;
+        java.util.List<?> loaded = world.loadedEntityList;
+        if (loaded != null) {
+            for (int index = 0; index < loaded.size(); index++) {
+                Object obj = loaded.get(index);
+                if (!(obj instanceof EntityLivingBase) || obj == player) {
+                    continue;
+                }
+                EntityLivingBase candidate = (EntityLivingBase) obj;
+                if (candidate.isDead || candidate.getHealth() <= 0.0F) {
+                    continue;
+                }
+                double dist = player.getDistanceToEntity(candidate);
+                if (dist > maxRange) {
+                    continue;
+                }
+                boolean hostile = candidate instanceof IMob;
+                if (best == null || (hostile && !bestHostile) || (hostile == bestHostile && dist < bestDist)) {
+                    best = candidate;
+                    bestDist = dist;
+                    bestHostile = hostile;
+                }
+            }
+        }
+        return best;
+    }
+
+    @Override
+    public JsonObject questAction(String op, String questId, int taskIndex) {
+        return QuestActionHelper.execute(op, questId, taskIndex);
+    }
+
+    @Override
+    public JsonObject sendChatMessage(String message) {
+        net.minecraft.client.entity.EntityClientPlayerMP player = this.mc.thePlayer;
+        if (player == null || this.mc.theWorld == null) {
+            throw ActionFailureException.executionError("player/world is not available");
+        }
+        boolean isCommand = message.startsWith("/");
+        boolean clientHandled = false;
+        if (isCommand) {
+            try {
+                clientHandled = net.minecraftforge.client.ClientCommandHandler.instance
+                        .executeCommand(player, message) != 0;
+            } catch (Throwable ignored) {
+                clientHandled = false;
+            }
+        }
+        if (!clientHandled) {
+            player.sendChatMessage(message);
+        }
+        JsonObject out = BridgeJson.object();
+        out.addProperty("sent", true);
+        out.addProperty("message", message);
+        out.addProperty("isCommand", isCommand);
+        out.addProperty("clientHandled", clientHandled);
+        return out;
     }
 
     /**

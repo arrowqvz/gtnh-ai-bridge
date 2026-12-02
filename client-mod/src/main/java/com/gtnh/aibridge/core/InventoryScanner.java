@@ -75,6 +75,23 @@ public final class InventoryScanner {
             }
         }
         inventory.add("slots", slots);
+
+        // 1.3.0: explicitly expose held item, armor, and GTNH Backhand offhand item when present
+        JsonObject held = itemToJson(player.getCurrentEquippedItem(), Integer.valueOf(player.inventory.currentItem));
+        inventory.add("heldItem", held == null ? com.google.gson.JsonNull.INSTANCE : held);
+
+        JsonObject offhand = itemToJson(resolveOffhandStack(player), null);
+        inventory.add("offhandItem", offhand == null ? com.google.gson.JsonNull.INSTANCE : offhand);
+
+        JsonArray armor = BridgeJson.array();
+        ItemStack[] armorSlots = player.inventory.armorInventory;
+        if (armorSlots != null) {
+            for (int index = 0; index < armorSlots.length; index++) {
+                JsonObject piece = itemToJson(armorSlots[index], Integer.valueOf(index));
+                armor.add(piece == null ? com.google.gson.JsonNull.INSTANCE : piece);
+            }
+        }
+        inventory.add("armor", armor);
         return inventory;
     }
 
@@ -109,7 +126,16 @@ public final class InventoryScanner {
         openGui.addProperty("guiClass", screen.getClass().getName());
         openGui.addProperty("screenClass", screen.getClass().getName());
 
+        JsonObject guiMeta = BridgeJson.object();
+        String stationKind = ItemNbtInspector.classifyGuiStation(screen.getClass().getName());
+        boolean isTinkersGui = stationKind.startsWith("tinkers_");
+        guiMeta.addProperty("stationKind", stationKind);
+        guiMeta.addProperty("isTinkersGui", isTinkersGui);
+
         EntityPlayer player = mc.thePlayer;
+        int containerSlotCount = 0;
+        int playerSlotCount = 0;
+        int phantomSlotCount = 0;
         JsonArray containerSlots = BridgeJson.array();
         if (container != null && container.inventorySlots != null) {
             for (Object element : container.inventorySlots) {
@@ -117,12 +143,27 @@ public final class InventoryScanner {
                     continue;
                 }
                 Slot slot = (Slot) element;
+                boolean isPlayerSlot = player != null
+                        && player.inventory != null
+                        && SlotOwnershipInspector.isPlayerInventorySlot(slot, player.inventory);
+                boolean isPhantom = SlotOwnershipInspector.isPhantomSlot(slot);
+                String slotGroup = SlotOwnershipInspector.slotGroupName(slot);
+                if (isPhantom) {
+                    phantomSlotCount++;
+                }
+                if (isPlayerSlot) {
+                    playerSlotCount++;
+                } else {
+                    containerSlotCount++;
+                }
                 JsonObject entry = BridgeJson.object();
                 entry.addProperty("slotNumber", slot.slotNumber);
                 entry.addProperty("slotIndex", slot.getSlotIndex());
-                entry.addProperty(
-                        "isPlayerInventory",
-                        player != null && player.inventory != null && slot.inventory == player.inventory);
+                entry.addProperty("isPlayerInventory", isPlayerSlot);
+                entry.addProperty("isPhantom", isPhantom);
+                if (slotGroup != null) {
+                    entry.addProperty("slotGroup", slotGroup);
+                }
                 JsonObject item = itemToJson(slot.getStack(), Integer.valueOf(slot.slotNumber));
                 if (item == null) {
                     entry.add("item", com.google.gson.JsonNull.INSTANCE);
@@ -132,6 +173,13 @@ public final class InventoryScanner {
                 containerSlots.add(entry);
             }
         }
+        guiMeta.addProperty("containerSlotCount", containerSlotCount);
+        guiMeta.addProperty("playerSlotCount", playerSlotCount);
+        guiMeta.addProperty("phantomSlotCount", phantomSlotCount);
+        if (isTinkersGui) {
+            probeTinkersGuiFields(gui, guiMeta);
+        }
+        openGui.add("guiMeta", guiMeta);
         openGui.add("containerSlots", containerSlots);
         return openGui;
     }
@@ -152,7 +200,8 @@ public final class InventoryScanner {
         if (slot != null) {
             item.addProperty("slot", slot.intValue());
         }
-        item.addProperty("item", itemId(stack.getItem()));
+        String registryId = itemId(stack.getItem());
+        item.addProperty("item", registryId);
         item.addProperty("meta", stack.getItemDamage());
         item.addProperty("count", stack.stackSize);
         item.addProperty("displayName", displayName(stack));
@@ -160,6 +209,7 @@ public final class InventoryScanner {
         Long damage = null;
         Long maxDamage = null;
         String material = null;
+        Integer tinkersHarvest = null;
 
         NBTTagCompound tag = stack.hasTagCompound() ? stack.getTagCompound() : null;
         if (tag != null) {
@@ -170,6 +220,18 @@ public final class InventoryScanner {
                 material = readString(stats, KEY_MATERIAL);
                 if (material == null) {
                     material = readString(stats, KEY_MATERIAL_FALLBACK);
+                }
+            }
+            ItemNbtInspector.TinkersDurability tic = ItemNbtInspector.inspectTinkersTool(tag, item);
+            if (tic != null) {
+                if (damage == null) {
+                    damage = tic.damage;
+                }
+                if (maxDamage == null) {
+                    maxDamage = tic.maxDamage;
+                }
+                if (item.has("tinkersHarvestLevel") && !item.get("tinkersHarvestLevel").isJsonNull()) {
+                    tinkersHarvest = Integer.valueOf(item.get("tinkersHarvestLevel").getAsInt());
                 }
             }
             if (damage == null) {
@@ -203,19 +265,42 @@ public final class InventoryScanner {
             item.addProperty("toolMaterial", material);
         }
         item.addProperty("hasNbt", stack.hasTagCompound());
-        // 1.1.0: food metadata so the planner can pick something edible without a second registry lookup
+        addForgeToolClasses(item, stack);
+        if (tinkersHarvest != null) {
+            ItemNbtInspector.inferTinkersToolClasses(
+                    registryId,
+                    tinkersHarvest.intValue(),
+                    item.getAsJsonArray("toolClasses"),
+                    item.getAsJsonObject("harvestLevels"));
+        }
+        // 1.1.0 + 1.3.1: food metadata & Spice of Life lunchbag / lunchbox support
         Item itemType = stack.getItem();
-        boolean food = itemType instanceof ItemFood;
-        item.addProperty("isFood", food);
-        if (food) {
-            Long foodHeal = foodHeal((ItemFood) itemType, stack);
-            if (foodHeal == null) {
-                item.add("foodHeal", com.google.gson.JsonNull.INSTANCE);
+        boolean isFoodContainer = ItemNbtInspector.isFoodContainerId(registryId);
+        item.addProperty("isFoodContainer", isFoodContainer);
+        if (isFoodContainer) {
+            JsonArray contents = inspectFoodContainer(tag);
+            item.add("lunchbagContents", contents);
+            boolean hasFoodInside = contents.size() > 0;
+            item.addProperty("isFood", hasFoodInside);
+            Long bestHeal = bestContainedFoodHeal(contents);
+            if (hasFoodInside && bestHeal != null) {
+                item.addProperty("foodHeal", bestHeal);
             } else {
-                item.addProperty("foodHeal", foodHeal);
+                item.add("foodHeal", com.google.gson.JsonNull.INSTANCE);
             }
         } else {
-            item.add("foodHeal", com.google.gson.JsonNull.INSTANCE);
+            boolean food = itemType instanceof ItemFood;
+            item.addProperty("isFood", food);
+            if (food) {
+                Long foodHeal = foodHeal((ItemFood) itemType, stack);
+                if (foodHeal == null) {
+                    item.add("foodHeal", com.google.gson.JsonNull.INSTANCE);
+                } else {
+                    item.addProperty("foodHeal", foodHeal);
+                }
+            } else {
+                item.add("foodHeal", com.google.gson.JsonNull.INSTANCE);
+            }
         }
         return item;
     }
@@ -225,12 +310,132 @@ public final class InventoryScanner {
      * @param stack the stack, used by GTNH food subclasses that vary the heal amount per metadata / NBT
      * @return the hunger points restored, or {@code null} when the item refuses to answer
      */
+    private static void addForgeToolClasses(JsonObject item, ItemStack stack) {
+        JsonArray classes = BridgeJson.array();
+        JsonObject levels = BridgeJson.object();
+        try {
+            Item itemType = stack.getItem();
+            java.util.Set<String> toolClasses = itemType.getToolClasses(stack);
+            if (toolClasses != null && !toolClasses.isEmpty()) {
+                for (String cls : toolClasses) {
+                    if (cls == null || cls.trim().isEmpty()) {
+                        continue;
+                    }
+                    classes.add(BridgeJson.primitive(cls));
+                    try {
+                        int level = itemType.getHarvestLevel(stack, cls);
+                        levels.addProperty(cls, level);
+                    } catch (Throwable ignored) {
+                        // ignore per-class failure
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // mod tools can throw on synthetic stacks
+        }
+        item.add("toolClasses", classes);
+        item.add("harvestLevels", levels);
+    }
+
+    private static ItemStack resolveOffhandStack(EntityPlayer player) {
+        if (player == null) {
+            return null;
+        }
+        try {
+            Class<?> backhand = Class.forName(
+                    "xonin.backhand.api.core.BackhandUtils",
+                    false,
+                    InventoryScanner.class.getClassLoader());
+            java.lang.reflect.Method getter = backhand.getMethod("getOffhandItem", EntityPlayer.class);
+            Object result = getter.invoke(null, player);
+            if (result instanceof ItemStack) {
+                return (ItemStack) result;
+            }
+        } catch (Throwable ignored) {
+            // Backhand not installed or API changed
+        }
+        return null;
+    }
+
     private static Long foodHeal(ItemFood food, ItemStack stack) {
         try {
             return Long.valueOf((long) food.func_150905_g(stack));
         } catch (Throwable throwable) {
             // a broken GTNH food subclass must never break the inventory scan
             return null;
+        }
+    }
+
+    private static JsonArray inspectFoodContainer(NBTTagCompound tag) {
+        return ItemNbtInspector.inspectFoodContainerNbt(tag, new ItemNbtInspector.FoodEntryResolver() {
+
+            @Override
+            public JsonObject resolve(NBTTagCompound entryTag) {
+                try {
+                    ItemStack sub = ItemStack.loadItemStackFromNBT(entryTag);
+                    if (sub == null || sub.getItem() == null) {
+                        return null;
+                    }
+                    JsonObject summary = BridgeJson.object();
+                    summary.addProperty("item", itemId(sub.getItem()));
+                    summary.addProperty("meta", sub.getItemDamage());
+                    summary.addProperty("count", sub.stackSize);
+                    summary.addProperty("displayName", displayName(sub));
+                    boolean isFood = sub.getItem() instanceof ItemFood;
+                    summary.addProperty("isFood", isFood);
+                    if (isFood) {
+                        Long heal = foodHeal((ItemFood) sub.getItem(), sub);
+                        if (heal != null) {
+                            summary.addProperty("foodHeal", heal);
+                        }
+                    }
+                    return summary;
+                } catch (Throwable ignored) {
+                    return null;
+                }
+            }
+        });
+    }
+
+    private static Long bestContainedFoodHeal(JsonArray contents) {
+        Long best = null;
+        if (contents == null) {
+            return null;
+        }
+        for (int index = 0; index < contents.size(); index++) {
+            com.google.gson.JsonElement elem = contents.get(index);
+            if (!elem.isJsonObject()) {
+                continue;
+            }
+            JsonObject obj = elem.getAsJsonObject();
+            if (obj.has("foodHeal") && !obj.get("foodHeal").isJsonNull()) {
+                long heal = obj.get("foodHeal").getAsLong();
+                if (best == null || heal > best.longValue()) {
+                    best = Long.valueOf(heal);
+                }
+            }
+        }
+        return best;
+    }
+
+    private static void probeTinkersGuiFields(GuiContainer gui, JsonObject guiMeta) {
+        if (gui == null || guiMeta == null) {
+            return;
+        }
+        String[] fieldNames = new String[] { "selectedButton", "activeSlot", "toolName", "guiType", "title" };
+        for (String fieldName : fieldNames) {
+            try {
+                java.lang.reflect.Field field = gui.getClass().getDeclaredField(fieldName);
+                field.setAccessible(true);
+                Object val = field.get(gui);
+                if (val instanceof Number) {
+                    guiMeta.addProperty(fieldName, (Number) val);
+                } else if (val instanceof String && !((String) val).isEmpty()) {
+                    guiMeta.addProperty(fieldName, (String) val);
+                }
+            } catch (Throwable ignored) {
+                // ignore absent / unaligned fields across Tinkers versions
+            }
         }
     }
 

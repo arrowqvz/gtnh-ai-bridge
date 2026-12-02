@@ -57,6 +57,11 @@ public final class BlockClassifier {
     /** Whole-word keywords that denote a wood / log block (1.1.0). */
     private static final String[] WOOD_WORDS = { "wood", "log", "plank", "planks" };
 
+    /** Whole-word / substring markers for surface resources that ores must never crowd out (1.3.0). */
+    private static final String[] SURFACE_RESOURCE_IDS = { "gravel", "clay", "water", "flowing_water", "garden",
+            "reeds", "sugar_cane", "cactus", "pumpkin", "melon_block", "berry", "bush", "crop", "cotton", "flax",
+            "hemp", "sapling" };
+
     private BlockClassifier() {}
 
     /**
@@ -142,6 +147,106 @@ public final class BlockClassifier {
         // loose fallback for the *log* family: log, log2, wood_log, log_rubber, ... ("log" is not a word boundary in
         // "log2" because of the trailing digit)
         return name.startsWith("log") || name.endsWith("log") || name.contains("_log");
+    }
+
+    /**
+     * Detects underground / vein ores (GregTech ores, small ores, vanilla ores, etc.) so {@link WorldScanner} can cap
+     * their slot budget and prevent them from flooding out surface resources (1.3.0).
+     *
+     * @param registryId block registry id, may be {@code null}
+     * @param displayName localised display name, may be {@code null}
+     * @return {@code true} when the block is an ore block
+     */
+    public static boolean isOreBlock(String registryId, String displayName) {
+        String id = normalize(registryId);
+        String name = namePart(id);
+        String display = normalize(displayName);
+        if (id.contains("blockores") || id.contains("blocksmallores") || name.contains("_ore")
+                || name.startsWith("ore_") || name.startsWith("tile.ore")) {
+            return true;
+        }
+        return containsWord(name, "ore") || containsWord(display, "ore");
+    }
+
+    /**
+     * Detects valuable early-game surface resources such as gravel, clay, water, Pam's gardens, reeds and crops so
+     * they survive truncation ahead of stone and underground ore veins (1.3.0).
+     *
+     * @param registryId block registry id, may be {@code null}
+     * @param displayName localised display name, may be {@code null}
+     * @return {@code true} when the block is a surface resource
+     */
+    public static boolean isSurfaceResource(String registryId, String displayName) {
+        String id = normalize(registryId);
+        String name = namePart(id);
+        String display = normalize(displayName);
+        for (String token : SURFACE_RESOURCE_IDS) {
+            if (name.contains(token) || containsWord(display, token)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Matches a block against a comma / space separated {@code blockFilter} string (1.3.0).
+     *
+     * @param registryId block registry id
+     * @param displayName block display name
+     * @param isWood whether {@code Block.isWood} returned {@code true}
+     * @param rawFilter comma/semicolon/whitespace separated filter expressions
+     * @return {@code true} when the block satisfies any token in {@code rawFilter}
+     */
+    public static boolean matchesBlockFilter(String registryId, String displayName, boolean isWood, String rawFilter) {
+        String filter = normalize(rawFilter);
+        if (filter.isEmpty()) {
+            return true;
+        }
+        String id = normalize(registryId);
+        String name = namePart(id);
+        String display = normalize(displayName);
+        String[] tokens = filter.split("[,;\\s]+");
+        for (int index = 0; index < tokens.length; index++) {
+            String token = tokens[index].trim();
+            if (token.isEmpty()) {
+                continue;
+            }
+            if ("wood".equals(token) || "log".equals(token) || "logs".equals(token)) {
+                if (isWoodBlock(id, name, display, isWood)) {
+                    return true;
+                }
+                continue;
+            }
+            if ("ore".equals(token) || "ores".equals(token)) {
+                if (isOreBlock(id, display)) {
+                    return true;
+                }
+                continue;
+            }
+            if ("surface".equals(token)) {
+                if (isSurfaceResource(id, display) || isWoodBlock(id, name, display, isWood)) {
+                    return true;
+                }
+                continue;
+            }
+            if ("water".equals(token)) {
+                if (id.contains("water") || display.contains("water")) {
+                    return true;
+                }
+                continue;
+            }
+            if ("table".equals(token) || "workbench".equals(token)) {
+                if (id.contains("crafting_table") || id.contains("workbench") || display.contains("crafting table")
+                        || display.contains("workbench")) {
+                    return true;
+                }
+                continue;
+            }
+            if (id.contains(token) || name.contains(token) || display.contains(token)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

@@ -10,10 +10,13 @@ import java.io.IOException;
 import java.nio.IntBuffer;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.imageio.ImageIO;
 
@@ -99,16 +102,21 @@ public final class FramebufferCapturer {
         final String outputPath;
         final int maxDimension;
         final long createdAtMillis;
+        final long enqueuedAtRenderFrame;
         volatile Outcome outcome;
 
-        PendingRequest(String outputPath, int maxDimension) {
+        PendingRequest(String outputPath, int maxDimension, long enqueuedAtRenderFrame) {
             this.outputPath = outputPath;
             this.maxDimension = maxDimension;
             this.createdAtMillis = System.currentTimeMillis();
+            this.enqueuedAtRenderFrame = enqueuedAtRenderFrame;
         }
     }
 
     private final Map<String, PendingRequest> requests = new ConcurrentHashMap<String, PendingRequest>();
+    private final AtomicLong renderFrameCounter = new AtomicLong();
+    private final AtomicLong captureSequence = new AtomicLong();
+    private volatile String lastCaptureSha256;
 
     /**
      * Enqueues a screenshot capture to be fulfilled on the next {@code RenderTickEvent (Phase.END)}.
@@ -121,7 +129,7 @@ public final class FramebufferCapturer {
         evictStale();
         int clampedMax = clampMaxDimension(maxDimension);
         String id = "shot-" + UUID.randomUUID().toString();
-        requests.put(id, new PendingRequest(outputPath, clampedMax));
+        requests.put(id, new PendingRequest(outputPath, clampedMax, renderFrameCounter.get()));
         return id;
     }
 
@@ -164,6 +172,7 @@ public final class FramebufferCapturer {
      */
     @SideOnly(Side.CLIENT)
     public void onRenderTickEnd(Minecraft mc) {
+        long currentFrame = renderFrameCounter.incrementAndGet();
         if (requests.isEmpty() || mc == null) {
             return;
         }
@@ -175,6 +184,10 @@ public final class FramebufferCapturer {
         for (Map.Entry<String, PendingRequest> entry : requests.entrySet()) {
             PendingRequest pending = entry.getValue();
             if (pending == null || pending.outcome != null) {
+                continue;
+            }
+            // Wait for at least one fresh RenderTickEvent after the request was enqueued.
+            if (currentFrame <= pending.enqueuedAtRenderFrame) {
                 continue;
             }
             if (rawFrame == null && captureFailure == null) {
@@ -196,7 +209,7 @@ public final class FramebufferCapturer {
             }
             try {
                 File target = resolveOutputFile(pending.outputPath, mc.mcDataDir);
-                JsonObject result = encodeAndSave(rawFrame, target, pending.maxDimension, source, mc);
+                JsonObject result = encodeAndSave(rawFrame, target, pending.maxDimension, source, mc, currentFrame);
                 pending.outcome = Outcome.success(result);
             } catch (ActionFailureException failure) {
                 pending.outcome = Outcome.failure(failure);
@@ -220,9 +233,17 @@ public final class FramebufferCapturer {
 
         IntBuffer pixels = BufferUtils.createIntBuffer(texWidth * texHeight);
         int packAlignment = GL11.glGetInteger(GL11.GL_PACK_ALIGNMENT);
+        int packRowLength = GL11.glGetInteger(GL11.GL_PACK_ROW_LENGTH);
+        int packSkipPixels = GL11.glGetInteger(GL11.GL_PACK_SKIP_PIXELS);
+        int packSkipRows = GL11.glGetInteger(GL11.GL_PACK_SKIP_ROWS);
         int previousTexture = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
         try {
             GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 1);
+            GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, 0);
+            GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, 0);
+            GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, 0);
+            // Flush queued GL draw calls so the FBO texture holds the freshly rendered frame.
+            GL11.glFinish();
             if (useTexture) {
                 GL11.glBindTexture(GL11.GL_TEXTURE_2D, framebuffer.framebufferTexture);
                 GL11.glGetTexImage(GL11.GL_TEXTURE_2D, 0, GL12.GL_BGRA, GL12.GL_UNSIGNED_INT_8_8_8_8_REV, pixels);
@@ -231,6 +252,9 @@ public final class FramebufferCapturer {
             }
         } finally {
             GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, packAlignment);
+            GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, packRowLength);
+            GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, packSkipPixels);
+            GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, packSkipRows);
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, previousTexture);
         }
 
@@ -239,14 +263,16 @@ public final class FramebufferCapturer {
     }
 
     @SideOnly(Side.CLIENT)
-    private static JsonObject encodeAndSave(
+    private JsonObject encodeAndSave(
             BufferedImage rawFrame,
             File target,
             int maxDimension,
             String source,
-            Minecraft mc) throws IOException {
+            Minecraft mc,
+            long renderFrame) throws IOException {
         BufferedImage output = scaleDownIfNeeded(rawFrame, maxDimension);
-        long bytes = writePngAtomically(output, target);
+        byte[] bytes = encodePngBytes(output);
+        writeBytesAtomically(bytes, target);
 
         JsonObject result = BridgeJson.object();
         result.addProperty("path", canonicalOrAbsolute(target));
@@ -255,9 +281,11 @@ public final class FramebufferCapturer {
         result.addProperty("originalWidth", rawFrame.getWidth());
         result.addProperty("originalHeight", rawFrame.getHeight());
         result.addProperty("scaled", output != rawFrame);
-        result.addProperty("bytes", bytes);
+        result.addProperty("bytes", bytes.length);
         result.addProperty("source", source == null ? "framebuffer_texture" : source);
         result.addProperty("capturedAtMillis", System.currentTimeMillis());
+        result.addProperty("renderFrame", renderFrame);
+        recordCaptureMetadata(bytes, result);
 
         boolean inWorld = mc != null && mc.thePlayer != null && mc.theWorld != null;
         result.addProperty("inWorld", inWorld);
@@ -269,6 +297,53 @@ public final class FramebufferCapturer {
             result.addProperty("guiClass", screen.getClass().getName());
         }
         return result;
+    }
+
+    /**
+     * Records monotonic sequence and SHA-256 duplicate detection onto {@code result}. Exposed for unit tests.
+     *
+     * @param pngBytes encoded PNG payload
+     * @param result destination metadata JSON object
+     */
+    public void recordCaptureMetadata(byte[] pngBytes, JsonObject result) {
+        if (result == null) {
+            return;
+        }
+        long seq = captureSequence.incrementAndGet();
+        String hash = sha256Hex(pngBytes);
+        boolean identical = hash != null && hash.equals(lastCaptureSha256);
+        lastCaptureSha256 = hash;
+        result.addProperty("frameSeq", seq);
+        if (hash != null) {
+            result.addProperty("sha256", hash);
+        }
+        result.addProperty("identicalToPrevious", identical);
+    }
+
+    /**
+     * Computes lowercase hex SHA-256 of {@code bytes}.
+     *
+     * @param bytes input bytes
+     * @return 64-char hex digest, or {@code null} when input is {@code null}
+     */
+    public static String sha256Hex(byte[] bytes) {
+        if (bytes == null) {
+            return null;
+        }
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
+            StringBuilder hex = new StringBuilder(digest.length * 2);
+            for (int index = 0; index < digest.length; index++) {
+                int v = digest[index] & 0xFF;
+                if (v < 16) {
+                    hex.append('0');
+                }
+                hex.append(Integer.toHexString(v));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException impossible) {
+            return null;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -370,12 +445,19 @@ public final class FramebufferCapturer {
      * @return number of bytes written
      * @throws IOException when encoding or writing fails
      */
-    public static long writePngAtomically(BufferedImage image, File target) throws IOException {
+    public static byte[] encodePngBytes(BufferedImage image) throws IOException {
         ByteArrayOutputStream encoded = new ByteArrayOutputStream(65536);
         if (!ImageIO.write(image, "png", encoded)) {
             throw new IOException("ImageIO PNG writer is unavailable");
         }
-        byte[] bytes = encoded.toByteArray();
+        return encoded.toByteArray();
+    }
+
+    public static long writePngAtomically(BufferedImage image, File target) throws IOException {
+        return writeBytesAtomically(encodePngBytes(image), target);
+    }
+
+    private static long writeBytesAtomically(byte[] bytes, File target) throws IOException {
         File absoluteTarget = target.getAbsoluteFile();
         File parent = absoluteTarget.getParentFile();
         if (parent != null && !parent.exists()) {

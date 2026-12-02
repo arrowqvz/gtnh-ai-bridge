@@ -62,6 +62,12 @@ public final class WorldScanner {
     public static final int MAX_RADIUS = 32;
     /** Absolute upper bound of returned blocks (1.2.0: raised from 256 to 1024 to prevent large-radius crowding). */
     public static final int MAX_BLOCKS = 1024;
+    /** Default upper bound of ore entries returned when unfiltered so underground veins never hide surface targets (1.3.0). */
+    public static final int DEFAULT_ORE_QUOTA = 24;
+    /** Immediate close-quarters shell radius prioritised first (including ores) so underground tunnels never drop head/feet/front blocks (1.3.2). */
+    public static final int IMMEDIATE_SHELL_RADIUS = 2;
+    /** Radius around player feet prioritised so {@code goto} always receives local ground support (1.3.0). */
+    public static final int WALKING_ENVELOPE_RADIUS = 4;
     /** Radius (in blocks) used by {@link #scanNearbyDrops(Minecraft)} and {@link #scanNearbyHostiles(Minecraft)}. */
     public static final double NEARBY_ENTITY_RADIUS = 16.0D;
 
@@ -141,22 +147,72 @@ public final class WorldScanner {
      * @return the {@code nearbyBlocks} array
      */
     public JsonArray scanNearbyBlocks(Minecraft mc, int radius, int maxBlocks, boolean onlyWood) {
+        return scanNearbyBlocksReport(mc, radius, maxBlocks, onlyWood, null, DEFAULT_ORE_QUOTA).blocks;
+    }
+
+    /**
+     * Scans the blocks in a cube around the player with optional {@code onlyWood}, {@code blockFilter} and
+     * {@code oreQuota} anti-flooding controls (1.3.0).
+     *
+     * @param mc the Minecraft client
+     * @param radius cube radius in blocks
+     * @param maxBlocks maximum number of entries
+     * @param onlyWood when {@code true}, restrict to wood / log blocks
+     * @param blockFilter optional comma/space filter expression (e.g. {@code "gravel,clay,water"})
+     * @param oreQuota maximum ore entries allowed in unfiltered mode ({@code < 0} uses {@link #DEFAULT_ORE_QUOTA})
+     * @return scan report containing the JSON array, total found count and truncation flag
+     */
+    public ScanReport scanNearbyBlocksReport(
+            Minecraft mc,
+            int radius,
+            int maxBlocks,
+            boolean onlyWood,
+            String blockFilter,
+            int oreQuota) {
+        return scanNearbyBlocksReport(mc, radius, radius, maxBlocks, onlyWood, blockFilter, oreQuota);
+    }
+
+    /**
+     * Scans blocks in a bounding box {@code [-radius..+radius]} horizontally and {@code [-yRadius..+yRadius]}
+     * vertically around the player's feet, with immediate-shell anti-truncation and optional filters (1.3.2).
+     *
+     * @param mc the Minecraft client
+     * @param radius horizontal cube radius in blocks
+     * @param yRadius vertical cube radius in blocks ({@code <= 0} uses {@code radius})
+     * @param maxBlocks maximum number of entries
+     * @param onlyWood when {@code true}, restrict to wood / log blocks
+     * @param blockFilter optional comma/space filter expression (e.g. {@code "gravel,clay,water"})
+     * @param oreQuota maximum outer-ore entries allowed in unfiltered mode ({@code < 0} uses {@link #DEFAULT_ORE_QUOTA})
+     * @return scan report containing the JSON array, total found count and truncation flag
+     */
+    public ScanReport scanNearbyBlocksReport(
+            Minecraft mc,
+            int radius,
+            int yRadius,
+            int maxBlocks,
+            boolean onlyWood,
+            String blockFilter,
+            int oreQuota) {
         JsonArray result = BridgeJson.array();
         if (mc == null || mc.thePlayer == null || mc.theWorld == null) {
-            return result;
+            return new ScanReport(result, 0, false);
         }
         World world = mc.theWorld;
         int clampedRadius = clampRadius(radius);
+        int clampedYRadius = yRadius <= 0 ? clampedRadius : clampRadius(yRadius);
         int clampedMax = clampMaxBlocks(maxBlocks);
+        int effectiveOreQuota = oreQuota < 0 ? DEFAULT_ORE_QUOTA : Math.min(oreQuota, clampedMax);
+        String trimmedFilter = blockFilter == null ? "" : blockFilter.trim();
+        boolean hasFilter = !trimmedFilter.isEmpty();
 
         EntityPlayer player = mc.thePlayer;
         int centerX = (int) Math.floor(player.posX);
         int centerY = playerFloorY(player);
         int centerZ = (int) Math.floor(player.posZ);
 
-        List<Candidate> found = new ArrayList<Candidate>();
+        List<ScanCandidate> found = new ArrayList<ScanCandidate>();
         for (int offsetX = -clampedRadius; offsetX <= clampedRadius; offsetX++) {
-            for (int offsetY = -clampedRadius; offsetY <= clampedRadius; offsetY++) {
+            for (int offsetY = -clampedYRadius; offsetY <= clampedYRadius; offsetY++) {
                 for (int offsetZ = -clampedRadius; offsetZ <= clampedRadius; offsetZ++) {
                     int x = centerX + offsetX;
                     int y = centerY + offsetY;
@@ -174,36 +230,57 @@ public final class WorldScanner {
                     String registryId = blockId(block);
                     String localisedName = localisedName(block);
                     boolean wood = isWoodBlock(world, block, x, y, z);
-                    if (onlyWood && !wood && !BlockClassifier.isWoodBlock(registryId, localisedName, false)) {
+                    boolean classifiedWood = wood || BlockClassifier.isWoodBlock(registryId, localisedName, false);
+                    if (onlyWood && !classifiedWood) {
                         continue;
                     }
-                    int tier = BlockClassifier
-                            .tierOf(registryId, localisedName, hasTileEntity(world, x, y, z), wood);
+                    if (hasFilter && !BlockClassifier.matchesBlockFilter(registryId, localisedName, wood, trimmedFilter)) {
+                        continue;
+                    }
+                    boolean hasTile = hasTileEntity(world, x, y, z);
+                    int tier = BlockClassifier.tierOf(registryId, localisedName, hasTile, wood);
+                    boolean ore = BlockClassifier.isOreBlock(registryId, localisedName);
+                    boolean surface = BlockClassifier.isSurfaceResource(registryId, localisedName);
                     double deltaX = x + 0.5D - player.posX;
                     double deltaY = y + 0.5D - player.posY;
                     double deltaZ = z + 0.5D - player.posZ;
                     double dist = Math.sqrt(deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ);
-                    found.add(new Candidate(x, y, z, registryId, tier, dist, wood, isSolid(block)));
+                    found.add(
+                            new ScanCandidate(
+                                    x,
+                                    y,
+                                    z,
+                                    registryId,
+                                    localisedName == null ? "" : localisedName,
+                                    tier,
+                                    dist,
+                                    classifiedWood,
+                                    isSolid(block),
+                                    ore,
+                                    surface));
                 }
             }
         }
 
-        Collections.sort(found, CANDIDATE_ORDER);
+        SelectionResult selection = selectCandidates(
+                found,
+                centerX,
+                centerY,
+                centerZ,
+                clampedMax,
+                effectiveOreQuota,
+                onlyWood || hasFilter);
 
-        for (int index = 0; index < found.size() && index < clampedMax; index++) {
-            Candidate candidate = found.get(index);
+        for (int index = 0; index < selection.selected.size(); index++) {
+            ScanCandidate candidate = selection.selected.get(index);
+            Block block = world.getBlock(candidate.x, candidate.y, candidate.z);
+            int meta = world.getBlockMetadata(candidate.x, candidate.y, candidate.z);
             JsonObject entry = BridgeJson.object();
             entry.addProperty("block", candidate.registryId);
-            entry.addProperty("meta", world.getBlockMetadata(candidate.x, candidate.y, candidate.z));
+            entry.addProperty("meta", meta);
             entry.addProperty(
                     "displayName",
-                    resolveDisplayName(
-                            mc,
-                            world,
-                            candidate.x,
-                            candidate.y,
-                            candidate.z,
-                            world.getBlock(candidate.x, candidate.y, candidate.z)));
+                    resolveDisplayName(mc, world, candidate.x, candidate.y, candidate.z, block));
             JsonArray pos = BridgeJson.array();
             pos.add(BridgeJson.primitive((long) candidate.x));
             pos.add(BridgeJson.primitive((long) candidate.y));
@@ -214,13 +291,187 @@ public final class WorldScanner {
             entry.addProperty("tierName", BlockClassifier.tierLabel(candidate.tier));
             entry.addProperty("isWood", candidate.wood);
             entry.addProperty("solid", candidate.solid);
+            String harvestTool = resolveHarvestTool(block, meta);
+            if (harvestTool != null) {
+                entry.addProperty("harvestTool", harvestTool);
+            }
+            int harvestLevel = resolveHarvestLevel(block, meta);
+            if (harvestLevel >= 0) {
+                entry.addProperty("harvestLevel", harvestLevel);
+            }
             JsonArray signLines = extractSignText(world, candidate.x, candidate.y, candidate.z);
             if (signLines != null) {
                 entry.add("signText", signLines);
             }
             result.add(entry);
         }
-        return result;
+        return new ScanReport(result, selection.totalFound, selection.truncated);
+    }
+
+    /**
+     * Pure selection / anti-ore-flooding algorithm shared by live scans and unit tests (1.3.0).
+     *
+     * @param all all scanned non-air candidates
+     * @param centerX player floor X
+     * @param centerY player floor Y
+     * @param centerZ player floor Z
+     * @param maxBlocks maximum entries to return
+     * @param oreQuota maximum ore entries in unfiltered mode
+     * @param filteredMode {@code true} when {@code onlyWood} or {@code blockFilter} already restricted results
+     * @return selected candidates plus total count and truncation flag
+     */
+    public static SelectionResult selectCandidates(
+            List<ScanCandidate> all,
+            int centerX,
+            int centerY,
+            int centerZ,
+            int maxBlocks,
+            int oreQuota,
+            boolean filteredMode) {
+        if (all == null || all.isEmpty() || maxBlocks <= 0) {
+            return new SelectionResult(Collections.<ScanCandidate>emptyList(), 0, false);
+        }
+        int totalFound = all.size();
+        if (filteredMode) {
+            List<ScanCandidate> sorted = new ArrayList<ScanCandidate>(all);
+            Collections.sort(sorted, DIST_ORDER);
+            int limit = Math.min(maxBlocks, sorted.size());
+            return new SelectionResult(
+                    new ArrayList<ScanCandidate>(sorted.subList(0, limit)),
+                    totalFound,
+                    sorted.size() > limit);
+        }
+
+        List<ScanCandidate> immediateShell = new ArrayList<ScanCandidate>();
+        List<ScanCandidate> envelope = new ArrayList<ScanCandidate>();
+        List<ScanCandidate> nonOreInteractive = new ArrayList<ScanCandidate>();
+        List<ScanCandidate> surfaceAndWood = new ArrayList<ScanCandidate>();
+        List<ScanCandidate> otherNonTerrain = new ArrayList<ScanCandidate>();
+        List<ScanCandidate> ores = new ArrayList<ScanCandidate>();
+        List<ScanCandidate> terrain = new ArrayList<ScanCandidate>();
+
+        for (int index = 0; index < all.size(); index++) {
+            ScanCandidate candidate = all.get(index);
+            int dx = Math.abs(candidate.x - centerX);
+            int dz = Math.abs(candidate.z - centerZ);
+            if (dx <= IMMEDIATE_SHELL_RADIUS
+                    && dz <= IMMEDIATE_SHELL_RADIUS
+                    && candidate.y >= centerY - 2
+                    && candidate.y <= centerY + 3) {
+                immediateShell.add(candidate);
+            }
+            boolean inEnvelope = dx <= WALKING_ENVELOPE_RADIUS
+                    && dz <= WALKING_ENVELOPE_RADIUS
+                    && candidate.y >= centerY - 3
+                    && candidate.y <= centerY + 2;
+            if (inEnvelope) {
+                envelope.add(candidate);
+            }
+            if (candidate.ore) {
+                ores.add(candidate);
+            } else if (candidate.tier == BlockClassifier.TIER_INTERACTIVE) {
+                nonOreInteractive.add(candidate);
+            } else if (candidate.surfaceResource || candidate.wood) {
+                surfaceAndWood.add(candidate);
+            } else if (candidate.tier == BlockClassifier.TIER_OTHER) {
+                otherNonTerrain.add(candidate);
+            } else {
+                terrain.add(candidate);
+            }
+        }
+
+        final int cx = centerX;
+        final int cy = centerY;
+        final int cz = centerZ;
+        Collections.sort(immediateShell, new Comparator<ScanCandidate>() {
+
+            @Override
+            public int compare(ScanCandidate left, ScanCandidate right) {
+                int leftCore = (Math.abs(left.x - cx) <= 1 && Math.abs(left.z - cz) <= 1
+                        && left.y >= cy - 1 && left.y <= cy + 2) ? 0 : 1;
+                int rightCore = (Math.abs(right.x - cx) <= 1 && Math.abs(right.z - cz) <= 1
+                        && right.y >= cy - 1 && right.y <= cy + 2) ? 0 : 1;
+                int byCore = Integer.compare(leftCore, rightCore);
+                if (byCore != 0) {
+                    return byCore;
+                }
+                return Double.compare(left.dist, right.dist);
+            }
+        });
+        Collections.sort(envelope, new Comparator<ScanCandidate>() {
+
+            @Override
+            public int compare(ScanCandidate left, ScanCandidate right) {
+                int leftBand = (!left.ore && left.y >= cy - 2 && left.y <= cy + 2) ? 0 : 1;
+                int rightBand = (!right.ore && right.y >= cy - 2 && right.y <= cy + 2) ? 0 : 1;
+                int byBand = Integer.compare(leftBand, rightBand);
+                if (byBand != 0) {
+                    return byBand;
+                }
+                return Double.compare(left.dist, right.dist);
+            }
+        });
+        Collections.sort(nonOreInteractive, DIST_ORDER);
+        Collections.sort(surfaceAndWood, DIST_ORDER);
+        Collections.sort(otherNonTerrain, DIST_ORDER);
+        Collections.sort(ores, DIST_ORDER);
+        Collections.sort(terrain, DIST_ORDER);
+
+        int effectiveOreQuota = oreQuota < 0 ? DEFAULT_ORE_QUOTA : oreQuota;
+        int shellCap = maxBlocks >= 256
+                ? Math.min(immediateShell.size(), maxBlocks / 2)
+                : Math.min(immediateShell.size(), Math.max(28, (maxBlocks * 2) / 5));
+        int envelopeCap = maxBlocks >= 128 ? Math.max(32, (maxBlocks * 3) / 5) : Math.max(12, maxBlocks / 3);
+
+        List<ScanCandidate> selected = new ArrayList<ScanCandidate>(Math.min(maxBlocks, all.size()));
+        java.util.HashSet<Long> seen = new java.util.HashSet<Long>();
+
+        int shellAdded = 0;
+        for (int index = 0; index < immediateShell.size() && selected.size() < maxBlocks && shellAdded < shellCap; index++) {
+            ScanCandidate candidate = immediateShell.get(index);
+            if (seen.add(packPos(candidate.x, candidate.y, candidate.z))) {
+                selected.add(candidate);
+                shellAdded++;
+            }
+        }
+
+        int envelopeAdded = 0;
+        for (int index = 0; index < envelope.size() && selected.size() < maxBlocks && envelopeAdded < envelopeCap; index++) {
+            ScanCandidate candidate = envelope.get(index);
+            if (!candidate.ore && seen.add(packPos(candidate.x, candidate.y, candidate.z))) {
+                selected.add(candidate);
+                envelopeAdded++;
+            }
+        }
+
+        appendBucket(selected, seen, nonOreInteractive, maxBlocks, maxBlocks);
+        appendBucket(selected, seen, surfaceAndWood, maxBlocks, maxBlocks);
+        appendBucket(selected, seen, otherNonTerrain, maxBlocks, maxBlocks);
+        // Count ores already preserved inside the immediate shell only up to quota, or fill remaining outer ore quota.
+        appendBucket(selected, seen, ores, maxBlocks, effectiveOreQuota);
+        appendBucket(selected, seen, terrain, maxBlocks, maxBlocks);
+
+        return new SelectionResult(selected, totalFound, totalFound > selected.size());
+    }
+
+    private static void appendBucket(
+            List<ScanCandidate> out,
+            java.util.HashSet<Long> seen,
+            List<ScanCandidate> bucket,
+            int maxTotal,
+            int bucketCap) {
+        int added = 0;
+        for (int index = 0; index < bucket.size() && out.size() < maxTotal && added < bucketCap; index++) {
+            ScanCandidate candidate = bucket.get(index);
+            if (seen.add(packPos(candidate.x, candidate.y, candidate.z))) {
+                out.add(candidate);
+                added++;
+            }
+        }
+    }
+
+    private static long packPos(int x, int y, int z) {
+        return (((long) x & 0x3FFFFFFL) << 38) | (((long) z & 0x3FFFFFFL) << 12) | ((long) y & 0xFFFL);
     }
 
     private static JsonArray extractSignText(World world, int x, int y, int z) {
@@ -655,27 +906,95 @@ public final class WorldScanner {
         return entity.getClass().getSimpleName();
     }
 
+    private static String resolveHarvestTool(Block block, int meta) {
+        if (block == null) {
+            return null;
+        }
+        try {
+            String tool = block.getHarvestTool(meta);
+            return tool == null || tool.trim().isEmpty() ? null : tool.trim();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static int resolveHarvestLevel(Block block, int meta) {
+        if (block == null) {
+            return -1;
+        }
+        try {
+            return block.getHarvestLevel(meta);
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    /** Scan output bundle returned by {@link #scanNearbyBlocksReport(Minecraft, int, int, boolean, String, int)}. */
+    public static final class ScanReport {
+
+        public final JsonArray blocks;
+        public final int totalFound;
+        public final boolean truncated;
+
+        public ScanReport(JsonArray blocks, int totalFound, boolean truncated) {
+            this.blocks = blocks;
+            this.totalFound = totalFound;
+            this.truncated = truncated;
+        }
+    }
+
+    /** Result of {@link #selectCandidates(List, int, int, int, int, int, boolean)}. */
+    public static final class SelectionResult {
+
+        public final List<ScanCandidate> selected;
+        public final int totalFound;
+        public final boolean truncated;
+
+        public SelectionResult(List<ScanCandidate> selected, int totalFound, boolean truncated) {
+            this.selected = selected;
+            this.totalFound = totalFound;
+            this.truncated = truncated;
+        }
+    }
+
     /** One scanned block before it is turned into JSON. */
-    private static final class Candidate {
+    public static final class ScanCandidate {
 
-        private final int x;
-        private final int y;
-        private final int z;
-        private final String registryId;
-        private final int tier;
-        private final double dist;
-        private final boolean wood;
-        private final boolean solid;
+        public final int x;
+        public final int y;
+        public final int z;
+        public final String registryId;
+        public final String displayName;
+        public final int tier;
+        public final double dist;
+        public final boolean wood;
+        public final boolean solid;
+        public final boolean ore;
+        public final boolean surfaceResource;
 
-        private Candidate(int x, int y, int z, String registryId, int tier, double dist, boolean wood, boolean solid) {
+        public ScanCandidate(
+                int x,
+                int y,
+                int z,
+                String registryId,
+                String displayName,
+                int tier,
+                double dist,
+                boolean wood,
+                boolean solid,
+                boolean ore,
+                boolean surfaceResource) {
             this.x = x;
             this.y = y;
             this.z = z;
             this.registryId = registryId;
+            this.displayName = displayName;
             this.tier = tier;
             this.dist = dist;
             this.wood = wood;
             this.solid = solid;
+            this.ore = ore;
+            this.surfaceResource = surfaceResource;
         }
     }
 
@@ -691,15 +1010,11 @@ public final class WorldScanner {
         }
     }
 
-    /** §5.3.2 ordering: interactive first, then by distance. */
-    private static final Comparator<Candidate> CANDIDATE_ORDER = new Comparator<Candidate>() {
+    /** Distance ordering used inside priority buckets and filtered scans. */
+    private static final Comparator<ScanCandidate> DIST_ORDER = new Comparator<ScanCandidate>() {
 
         @Override
-        public int compare(Candidate left, Candidate right) {
-            int byTier = Integer.compare(left.tier, right.tier);
-            if (byTier != 0) {
-                return byTier;
-            }
+        public int compare(ScanCandidate left, ScanCandidate right) {
             return Double.compare(left.dist, right.dist);
         }
     };

@@ -167,7 +167,7 @@ Python `ai-brain` omits fields equal to their default values when serializing `p
    - Calls `sendUseItem` / holds `keyBindUseItem` for `ticks` ticks (supporting multi-tick food eating in GTNH), then releases & calls `onStoppedUsingItem` if `release == true`.
 7. **`window_click` (`WindowClickAction`)**:
    - `slot`: int (required, `-999` or `0..containerSlots.size()-1`).
-   - `button`: int, default **`0`** (`0..2`).
+   - `button`: int, default **`0`** (`0..8`: `0..2` mouse buttons, `0..8` hotbar swap indices when `mode == 2`).
    - `mode`: int, default **`0`** (`0..6`).
    - `windowId`: optional int (if present and mismatches open `GuiContainer.inventorySlots.windowId`, fail with `EXECUTION_ERROR`).
    - Missing open `GuiContainer` and an out-of-range `slot` also fail with `EXECUTION_ERROR` (state problem, not a malformed request); malformed/absent fields are `INVALID_REQUEST`.
@@ -259,3 +259,49 @@ Whenever this project reaches a new milestone or completes significant capabilit
    - Commit clean changes (`git commit`) and push (`git push origin main`).
    - Tag `v<ver>` and create a corresponding GitHub Release with concise release notes.
    - Attach **ONLY** the reobfuscated production JAR (`client-mod/build/libs/gtnh-ai-bridge-client-<ver>.jar`). **NEVER** upload `-dev.jar`.
+
+---
+
+## 9. 1.3.0 — Control-Layer Convergence, Ore Anti-Flooding, Fresh Screenshots & Triggers
+
+1. **Architecture Separation (`SKILL.md` vs `quest_cli.py` / `PLAY_PROTOCOL.md`)**:
+   - The Java bridge and `ai-brain/skills_cli.py` stay focused strictly on deterministic control, perception, pathing, tool matching, container/GUI input, and safety guards; BetterQuesting strategy and progression loops live independently in `quest_cli.py` and `PLAY_PROTOCOL.md`.
+2. **`WorldScanner` Ore Quota, Walking Envelope & `blockFilter`**:
+   - Added `WorldScanner.selectCandidates(...)` with `DEFAULT_ORE_QUOTA = 24`, reserving the player's local `±4` walking ground envelope and prioritizing non-ore interactive blocks & surface resources (`gravel`, `clay`, `water`, Pam's `garden`, crops, `wood`) ahead of underground ore veins (`gregtech:gt.blockores*`).
+   - `get_state` supports optional `blockFilter` (comma/space tokens) and `oreQuota`, and `StateSnapshot` emits `nearbyBlocksTruncated` and `nearbyBlocksTotalFound` plus `harvestTool` / `harvestLevel` per block.
+3. **`FramebufferCapturer` Fresh-Frame Barrier & Hash Telemetry**:
+   - Tracks monotonic `renderFrameCounter` and `captureSequence`, waits for `currentFrame > enqueuedAtRenderFrame`, resets GL pixel store state (`GL_PACK_ROW_LENGTH = 0`, `GL_PACK_SKIP_PIXELS = 0`, `GL_PACK_SKIP_ROWS = 0`, `GL_PACK_ALIGNMENT = 1`), calls `GL11.glFinish()` before texture/pixel readback, and emits `frameSeq`, `renderFrame`, `sha256`, and `identicalToPrevious`. HTTP `sendJson` sets `Cache-Control: no-store`.
+4. **`InventoryScanner` Extended Perception**:
+   - Exports Forge `toolClasses` & `harvestLevels` on `ItemInfo`, plus `heldItem`, `offhandItem` (reflective GTNH Backhand support), and 4-slot `armor` array on `inventory`.
+5. **New Actions (`gui_click`, `attack_entity`, `quest_action`) & In-Game `/ai` Command**:
+   - Registered pure client-side `/ai` command (`AiBridgeClientCommand` on `ClientCommandHandler`), queuing triggers exposed via `IN_GAME_TRIGGER` events, `get_triggers` / `ack_triggers`, `GET /triggers`, and `GET /help`.
+   - Added `GuiClickAction`, `AttackEntityAction`, and `QuestAction` (`QuestActionHelper` via reflection for `NetTaskCheckbox` / `NetQuestAction`).
+
+---
+
+## 10. 1.3.1 — Water-Escape, `window_click` Hotbar Swap, 3D A*, Tinkers / Spice of Life & Graded Safety
+
+1. **`window_click` `button` Range `[0..8]` (`WindowClickSpec`)**:
+   - Relaxed `WindowClickSpec.MAX_BUTTON` from `2` to `8` (matching `WindowClickParams` in Python) so `mode == 2` hotbar swaps into slots `3..8` succeed cleanly.
+2. **Simultaneous Jump + Forward & Swim Telemetry (`MoveAction` / `PlayerStateScanner`)**:
+   - `move_step` supports boolean `jump` alongside directional movement and automatically holds `JUMP` in `inWater` unless sneaking. `PlayerInfo` exports `inWater` and `air`.
+3. **Tinkers' Construct & Spice of Life Perception (`ItemNbtInspector` / `InventoryScanner`)**:
+   - Exports `InfiTool` fields (`tinkersHarvestLevel`, `tinkersToolLevel`, `tinkersToolXp`, `tinkersModifiers`, `tinkersBroken`), Spice of Life lunchbag/lunchbox contents (`isFoodContainer`, `lunchbagContents`, `isFood`), and `openGui.guiMeta` (`stationKind`, `isTinkersGui`, slot breakdown).
+4. **`skills_cli.py` 3D Navigation, Local Unstuck, Dynamic Stations & Graded Guard**:
+   - True 3D `(x, y, z)` ±1 A*, non-colliding plant passability, independent `radius=4` local terrain snapshot on block/hazard/unstuck, water-edge low-value drop skip, dynamic station discovery, SoL lunchbag cooldown eating, and non-lethal minor-scrape tolerance in `_guard`.
+
+---
+
+## 11. 1.3.2 — Underground Anti-Truncation, ModularUI Slot Ownership, Controlled `send_chat` & NEI `get_recipes`
+
+1. **Underground Immediate-Shell Anti-Truncation (`WorldScanner` + `AiStateController`)**:
+   - `get_state` accepts optional `params.yRadius` (`<= 0` defaults to `radius`) so `goto` can query wide XZ envelopes (`radius=5, yRadius=3, maxBlocks=1024`) without wasting budget on deep ceiling/floor rock.
+   - `WorldScanner.selectCandidates(...)` adds a Tier-0 `IMMEDIATE_SHELL_RADIUS = 2` (`|dx|<=2, |dz|<=2, y in [cy-2..cy+3]`) preserving all nearby solid and ore blocks around head/feet/front first so dense underground stone/ore veins never truncate nearby blocks or create false cliffs.
+2. **ModularUI 1 / 2 Slot Ownership (`SlotOwnershipInspector` + `InventoryScanner`)**:
+   - `isPlayerInventory` resolves across Vanilla `Slot.inventory`, `Slot.isSlotInInventory(...)`, ModularUI 1 (`BaseSlot` / `SlotItemHandler` / `PlayerMainInvWrapper`), and ModularUI 2 (`ModularSlot.isPlayerSlot` / `PlayerMainInvWrapper`).
+   - Container slot entries also expose `isPhantom` and optional `slotGroup`, preventing chest/machine skills from interacting with ModularUI ghost filter slots.
+3. **Controlled Chat / Slash Commands (`send_chat` / `SendChatAction`)**:
+   - Required `message` (`1..100` chars, trimmed, rejects ASCII control chars and `\u00a7`), denylists admin/destructive commands (`/ai`, `/op`, `/kill`, `/clear`, `/gamemode`, `/give`, `/setblock`, `/delhome`, etc.), and enforces `800ms` rate-limit. Routes client commands first via `ClientCommandHandler`, then `thePlayer.sendChatMessage(...)`.
+4. **NEI Recipe Lookup (`get_recipes` / `GET /recipes` / `NeiRecipeScanner`)**:
+   - Read-only command accepted while `PAUSED`, reflectively querying NEI `ItemList` / `GuiCraftingRecipe` / `GuiUsageRecipe` (with `CraftingManager` / `FurnaceRecipes` fallback) and emitting structured `outputs`, `ingredients` (with `gridSlot 1..9` & `alternatives`), `others`, and `gridSpec` (`1=...,2=...`).
+   - Hard agent rule: **Always query NEI (`skills_cli.py recipe <query>`) before crafting unfamiliar recipes; never trial-and-error in a crafting table.**

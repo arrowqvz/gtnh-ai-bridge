@@ -15,7 +15,8 @@ import com.gtnh.aibridge.core.BridgeJson;
  * </p>
  * <ul>
  * <li>{@code slot}: required; {@code -999} (click outside the GUI) or {@code 0..containerSlotCount-1}.</li>
- * <li>{@code button}: default {@code 0} ({@code 0..2}).</li>
+ * <li>{@code button}: default {@code 0} ({@code 0..8}; {@code 0..2} mouse buttons, {@code 0..8} hotbar swap index when
+ * {@code mode == 2}).</li>
  * <li>{@code mode}: default {@code 0} ({@code 0..6}, {@code 0} = left click, {@code 1} = right click,
  * {@code 2} = number key, {@code 3} = pick block, {@code 4} = drop, {@code 5}/{@code 6} = drag).</li>
  * <li>{@code windowId}: optional; when present it must match the open {@code GuiContainer} window id.</li>
@@ -35,8 +36,8 @@ final class WindowClickSpec {
     static final int DEFAULT_BUTTON = 0;
     /** §5.4.7 lower bound of {@code button}. */
     static final int MIN_BUTTON = 0;
-    /** §5.4.7 upper bound of {@code button}. */
-    static final int MAX_BUTTON = 2;
+    /** §5.4.7 upper bound of {@code button} ({@code 0..2} mouse buttons, {@code 0..8} hotbar swap slots). */
+    static final int MAX_BUTTON = 8;
     /** §5.4.7 default of {@code mode}. */
     static final int DEFAULT_MODE = 0;
     /** §5.4.7 lower bound of {@code mode}. */
@@ -50,7 +51,7 @@ final class WindowClickSpec {
     final Integer windowId;
     /** Slot to click, {@link #DROP_SLOT} or {@code >= 0}. */
     final int slot;
-    /** Mouse button, {@code 0..2}. */
+    /** Mouse button ({@code 0..2}) or hotbar swap index ({@code 0..8}). */
     final int button;
     /** Click mode, {@code 0..6}. */
     final int mode;

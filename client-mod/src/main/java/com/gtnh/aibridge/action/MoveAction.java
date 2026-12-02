@@ -81,6 +81,7 @@ public final class MoveAction implements ITickAction {
     private final int ticks;
     private final boolean sprint;
     private final boolean sneak;
+    private final boolean jump;
     private final EnumSet<ActionHost.Key> pressed = EnumSet.noneOf(ActionHost.Key.class);
 
     private boolean started;
@@ -115,6 +116,7 @@ public final class MoveAction implements ITickAction {
         this.ticks = reader.optIntInRange("ticks", DEFAULT_TICKS, MIN_TICKS, MAX_TICKS);
         this.sprint = reader.optBoolean("sprint", false);
         this.sneak = reader.optBoolean("sneak", false);
+        this.jump = reader.optBoolean("jump", false);
     }
 
     @Override
@@ -127,6 +129,11 @@ public final class MoveAction implements ITickAction {
         if (!this.started) {
             this.started = true;
             pressInitialKeys();
+        }
+        // Auto-swim: hold JUMP whenever the player is in water (unless explicitly sneaking) so
+        // walking forward in water keeps the player buoyant and able to climb 1-block shore banks.
+        if (!this.sneak && this.direction != Direction.SNEAK && this.host.isInWater()) {
+            press(ActionHost.Key.JUMP);
         }
         this.elapsed++;
         if (this.elapsed >= this.ticks) {
@@ -180,6 +187,9 @@ public final class MoveAction implements ITickAction {
         if (this.sneak) {
             press(ActionHost.Key.SNEAK);
         }
+        if (this.jump) {
+            press(ActionHost.Key.JUMP);
+        }
     }
 
     private void press(ActionHost.Key key) {
@@ -220,6 +230,7 @@ public final class MoveAction implements ITickAction {
         data.addProperty("ticks", this.elapsed);
         data.addProperty("sprint", this.sprint);
         data.addProperty("sneak", this.sneak);
+        data.addProperty("jump", this.jump);
         return data;
     }
 
@@ -253,6 +264,13 @@ public final class MoveAction implements ITickAction {
      */
     public boolean isSneak() {
         return sneak;
+    }
+
+    /**
+     * @return {@code true} when {@code jump} was requested alongside movement
+     */
+    public boolean isJump() {
+        return jump;
     }
 
     /**

@@ -31,6 +31,8 @@ public final class BridgeJson {
     public static final String EVENT_SAFETY_AUTO_PAUSED = "SAFETY_AUTO_PAUSED";
     /** Event pushed to every freshly connected WebSocket client. */
     public static final String EVENT_BRIDGE_HELLO = "BRIDGE_HELLO";
+    /** Event pushed when the player sends an in-game /ai command (1.3.0). */
+    public static final String EVENT_IN_GAME_TRIGGER = "IN_GAME_TRIGGER";
 
     private BridgeJson() {}
 

@@ -43,6 +43,8 @@ public final class PlayerStateScanner {
         info.addProperty("saturation", player.getFoodStats().getSaturationLevel());
         info.addProperty("heldSlot", player.inventory == null ? 0 : player.inventory.currentItem);
         info.addProperty("onGround", player.onGround);
+        info.addProperty("inWater", player.isInWater());
+        info.addProperty("air", player.getAir());
         info.addProperty("isDead", player.isDead);
         info.addProperty("dimension", player.dimension);
         // 1.1.0: damage feedback + day/night cycle, used by the planner to avoid acting while being hit and to time

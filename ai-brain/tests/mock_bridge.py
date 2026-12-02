@@ -200,6 +200,35 @@ class MockBridgeServer:
             }
             return response
 
+        if cmd == "get_recipes":
+            params = payload.get("params") or {}
+            q = str(params.get("query", ""))
+            response = self._base_response(req_id)
+            response["data"] = {
+                "available": True,
+                "source": "nei",
+                "query": q,
+                "mode": str(params.get("mode", "crafting")),
+                "matchedItems": [{"item": "minecraft:chest", "meta": 0, "count": 1, "displayName": "Chest"}],
+                "recipeCount": 1 if q else 0,
+                "recipes": [] if not q else [
+                    {
+                        "handlerName": "Shaped Crafting",
+                        "handlerId": "codechicken.nei.recipe.ShapedRecipeHandler",
+                        "recipeIndex": 0,
+                        "isCraftingTable": True,
+                        "outputs": [{"item": "minecraft:chest", "meta": 0, "count": 1, "displayName": "Chest"}],
+                        "ingredients": [{"item": "minecraft:planks", "meta": 0, "count": 1, "displayName": "Oak Wood Planks", "gridSlot": 1}],
+                        "others": [],
+                        "gridSpec": "1=minecraft:planks:0,2=minecraft:planks:0,3=minecraft:planks:0,4=minecraft:planks:0,6=minecraft:planks:0,7=minecraft:planks:0,8=minecraft:planks:0,9=minecraft:planks:0",
+                    }
+                ],
+                "tick": self.tick,
+                "paused": self.paused,
+                "pauseReason": self.reason.value,
+            }
+            return response
+
         if cmd == "set_paused":
             wanted = bool((payload.get("params") or {}).get("paused"))
             if wanted:

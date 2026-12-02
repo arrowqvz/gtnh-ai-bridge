@@ -148,7 +148,9 @@ if _bootstrap_code is not None:
 # Third party / project imports (only reachable once the venv is active)
 # ---------------------------------------------------------------------------
 
-from brain.schemas import ItemInfo  # noqa: E402
+import asyncio
+from brain.bridge_client import BridgeClient, BridgeError  # noqa: E402
+from brain.schemas import ActionName, ItemInfo  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -2561,6 +2563,57 @@ HANDLERS: dict[str, Callable[[QuestBook, ProgressSnapshot, argparse.Namespace, A
 }
 
 
+def _default_quest_action_sender(ws_url: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
+    async def _call() -> dict[str, Any]:
+        client = BridgeClient(ws_url=ws_url, request_timeout=timeout)
+        await client.connect()
+        try:
+            response = await client.send_action(
+                ActionName.QUEST_ACTION, params, preempt=False, timeout=timeout
+            )
+            response.require_ok()
+            return response.data or {}
+        finally:
+            await client.close()
+
+    return asyncio.run(_call())
+
+
+def cmd_quest_action(
+    book: QuestBook,
+    op: str,
+    args: argparse.Namespace,
+    out: Any,
+    *,
+    ws_url: str,
+    action_sender: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
+) -> int:
+    quest = book.quest(args.quest_id)
+    if quest is None:
+        matches = book.find_quests(str(args.quest_id))
+        quest = matches[0] if matches else None
+    if quest is None:
+        print(f"quest_cli: 未找到任务 {args.quest_id!r}", file=sys.stderr)
+        return EXIT_NOT_FOUND
+    params: dict[str, Any] = {"op": op, "questId": quest.key}
+    if op == "checkbox":
+        params["taskIndex"] = int(getattr(args, "task_index", 0))
+    timeout = float(getattr(args, "timeout", 5.0) or 5.0)
+    sender = action_sender or _default_quest_action_sender
+    try:
+        data = sender(ws_url, params, timeout)
+    except Exception as exc:  # noqa: BLE001
+        print(f"quest_cli: 执行 quest_action({op}) 失败: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    title_zh, title_en = book.quest_title(quest)
+    payload = {"ok": True, "op": op, "quest": quest.key, "title": title_zh, "titleEn": title_en, "data": data}
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2), file=out)
+    else:
+        print(f"[quest:{op}] 已提交 {title_zh} ({quest.key})", file=out)
+    return EXIT_OK
+
+
 # ---------------------------------------------------------------------------
 # CLI wiring
 # ---------------------------------------------------------------------------
@@ -2637,6 +2690,19 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_options(chapters, suppress=True)
     chapters.add_argument("--json", action="store_true", default=False, help="输出 JSON")
 
+    for op_name, op_help in (
+        ("check", "勾选 BetterQuesting 的 checkbox 任务并提交服务端"),
+        ("claim", "领取指定已完成任务的奖励"),
+        ("detect", "触发 BetterQuesting 探测提交判定"),
+    ):
+        sub_op = subparsers.add_parser(op_name, help=op_help)
+        _add_common_options(sub_op, suppress=True)
+        sub_op.add_argument("quest_id", help="任务 ID (Base64 / 数字 / high:low / 名称)")
+        if op_name == "check":
+            sub_op.add_argument("--task-index", type=int, default=0, help="checkbox 任务索引 (默认 0)")
+        sub_op.add_argument("--ws-url", default=None, help="桥接 WebSocket 地址")
+        sub_op.add_argument("--json", action="store_true", default=False, help="输出 JSON")
+
     return parser
 
 
@@ -2644,6 +2710,7 @@ def run(
     args: argparse.Namespace,
     *,
     fetcher: Fetcher | None = None,
+    action_sender: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
     out: Any = None,
     env: Mapping[str, str] | None = None,
     workspace_root: str | Path | None = None,
@@ -2678,6 +2745,21 @@ def run(
         env=environment,
         workspace_root=workspace,
     )
+    command = getattr(args, "command", None) or ""
+    if command in ("check", "claim", "detect"):
+        op_map = {"check": "checkbox", "claim": "claim", "detect": "detect"}
+        ws_url = getattr(args, "ws_url", None) or (
+            bridge_url.replace("http://", "ws://").replace("https://", "wss://").rstrip("/") + "/ws"
+        )
+        return cmd_quest_action(
+            book,
+            op_map[command],
+            args,
+            out,
+            ws_url=ws_url,
+            action_sender=action_sender,
+        )
+
     progress = collect_progress(
         book,
         instance,
@@ -2688,9 +2770,9 @@ def run(
         fetch=fetcher,
     )
 
-    handler = HANDLERS.get(getattr(args, "command", None) or "")
+    handler = HANDLERS.get(command)
     if handler is None:
-        print("quest_cli: 请指定子命令 (current / detail / search / chapters)", file=sys.stderr)
+        print("quest_cli: 请指定子命令 (current / detail / search / chapters / check / claim / detect)", file=sys.stderr)
         return EXIT_ERROR
     return handler(book, progress, args, out)
 

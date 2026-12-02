@@ -56,10 +56,28 @@ public class WindowClickActionTest {
     }
 
     @Test
-    public void buttonOutsideZeroToTwoIsRejected() {
-        JsonObject params = params(0);
-        params.addProperty("button", 3);
-        expectInvalidRequest(params, "button");
+    public void buttonOutsideZeroToEightIsRejected() {
+        JsonObject high = params(0);
+        high.addProperty("button", 9);
+        expectInvalidRequest(high, "[0..8]");
+
+        JsonObject low = params(0);
+        low.addProperty("button", -1);
+        expectInvalidRequest(low, "[0..8]");
+    }
+
+    @Test
+    public void hotbarSwapButtonsThreeToEightAreAccepted() {
+        for (int button : new int[] { 3, 8 }) {
+            JsonObject swap = params(15);
+            swap.addProperty("mode", 2);
+            swap.addProperty("button", button);
+            WindowClickAction action = new WindowClickAction(host, swap);
+            assertEquals(button, action.getButton());
+            assertEquals(2, action.getMode());
+            assertTrue(action.tick());
+            assertEquals("windowClick(7,15," + button + ",2)", host.lastCall());
+        }
     }
 
     @Test

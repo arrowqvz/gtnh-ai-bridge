@@ -230,5 +230,58 @@ public class MoveActionTest {
         assertEquals(2, data.get("ticks").getAsInt());
         assertTrue(data.get("sneak").getAsBoolean());
         assertFalse(data.get("sprint").getAsBoolean());
+        assertFalse(data.get("jump").getAsBoolean());
+    }
+
+    @Test
+    public void jumpFlagHoldsJumpSimultaneouslyWithForwardAndReleases() {
+        JsonObject params = new JsonObject();
+        params.addProperty("direction", "forward");
+        params.addProperty("jump", true);
+        params.addProperty("ticks", 3);
+        MoveAction action = new MoveAction(host, params);
+        assertTrue(action.isJump());
+
+        assertFalse(action.tick());
+        assertTrue(host.isKeyPressed(ActionHost.Key.FORWARD));
+        assertTrue(host.isKeyPressed(ActionHost.Key.JUMP));
+
+        assertFalse(action.tick());
+        assertTrue(action.tick());
+        assertFalse(host.isKeyPressed(ActionHost.Key.FORWARD));
+        assertFalse(host.isKeyPressed(ActionHost.Key.JUMP));
+        assertTrue(action.resultData().get("jump").getAsBoolean());
+    }
+
+    @Test
+    public void autoSwimsInWaterAndReleasesJumpOnAbort() {
+        host.inWater = true;
+        JsonObject params = new JsonObject();
+        params.addProperty("direction", "forward");
+        params.addProperty("ticks", 20);
+        MoveAction action = new MoveAction(host, params);
+
+        assertFalse(action.tick());
+        assertTrue(host.isKeyPressed(ActionHost.Key.FORWARD));
+        assertTrue(host.isKeyPressed(ActionHost.Key.JUMP));
+
+        action.abort("paused");
+        assertFalse(host.isKeyPressed(ActionHost.Key.FORWARD));
+        assertFalse(host.isKeyPressed(ActionHost.Key.JUMP));
+        assertTrue(action.getPressedKeys().isEmpty());
+    }
+
+    @Test
+    public void sneakInWaterDoesNotAutoJump() {
+        host.inWater = true;
+        JsonObject params = new JsonObject();
+        params.addProperty("direction", "forward");
+        params.addProperty("sneak", true);
+        params.addProperty("ticks", 2);
+        MoveAction action = new MoveAction(host, params);
+
+        assertFalse(action.tick());
+        assertTrue(host.isKeyPressed(ActionHost.Key.SNEAK));
+        assertFalse(host.isKeyPressed(ActionHost.Key.JUMP));
     }
 }

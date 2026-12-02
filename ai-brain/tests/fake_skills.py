@@ -269,10 +269,16 @@ class FakeSkillClient:
         self.paused_calls: list[bool] = []
         self.used_items: list[tuple[str, int]] = []
         self.mined: list[tuple[int, int, int]] = []
+        self.sent_chats: list[str] = []
+        self.recipe_catalog: dict[str, dict[str, Any]] = {}
         self.fail_next: list[tuple[str, str, str]] = []
         self.out_of_reach_first: set[str] = set()
         self._hurt_after: int | None = None
         self._health_drop_after: int | None = None
+        self._shot_seq: int = 0
+        self.pending_triggers: list[dict[str, Any]] = [
+            {"id": 1, "command": "task", "text": "collect gravel"}
+        ]
 
     # -- configuration helpers ------------------------------------------
 
@@ -310,8 +316,11 @@ class FakeSkillClient:
         self,
         *,
         radius: int | None = None,
+        y_radius: int | None = None,
         max_blocks: int | None = None,
         only_wood: bool | None = None,
+        block_filter: str | None = None,
+        ore_quota: int | None = None,
         timeout: float | None = None,
     ) -> StateSnapshot:
         self.get_state_calls.append((radius, max_blocks))
@@ -322,16 +331,18 @@ class FakeSkillClient:
         snapshot_dict = copy.deepcopy(self.state)
         player = snapshot_dict.get("player")
         blocks = snapshot_dict.get("nearbyBlocks") or []
-        if player is not None and (self.filter_by_player_radius or only_wood):
+        if player is not None and (self.filter_by_player_radius or only_wood or block_filter):
             px, py, pz = player["pos"]
             feet = math.floor(py - 1.62)
             eff_radius = 8 if radius is None else int(radius)
+            eff_y_radius = eff_radius if y_radius is None else int(y_radius)
+            tokens = [t.strip().lower() for t in (block_filter or "").split(",") if t.strip()]
             filtered = []
             for entry in blocks:
                 bx, by, bz = entry["pos"]
                 if self.filter_by_player_radius and (
                     abs(bx - math.floor(px)) > eff_radius
-                    or abs(by - feet) > eff_radius
+                    or abs(by - feet) > eff_y_radius
                     or abs(bz - math.floor(pz)) > eff_radius
                 ):
                     continue
@@ -341,12 +352,76 @@ class FakeSkillClient:
                     or "rubwood" in str(entry.get("block", "")).lower()
                 ):
                     continue
+                if tokens:
+                    hay = f"{entry.get('block', '')} {entry.get('displayName', '')}".lower()
+                    if not any(tok in hay for tok in tokens):
+                        continue
                 dist = math.sqrt((bx + 0.5 - px) ** 2 + (by + 0.5 - py) ** 2 + (bz + 0.5 - pz) ** 2)
                 updated = dict(entry)
                 updated["dist"] = round(dist, 2)
                 filtered.append(updated)
             snapshot_dict["nearbyBlocks"] = filtered
         return parse_state_snapshot(snapshot_dict)
+
+    async def get_triggers(self, *, ack: bool = False, timeout: float | None = None) -> dict[str, Any]:
+        items = list(self.pending_triggers)
+        if ack:
+            self.pending_triggers.clear()
+        return {"count": len(self.pending_triggers), "triggers": items}
+
+    async def ack_triggers(self, *, up_to_id: int | None = None, timeout: float | None = None) -> dict[str, Any]:
+        if up_to_id is None:
+            self.pending_triggers.clear()
+        else:
+            self.pending_triggers = [t for t in self.pending_triggers if int(t.get("id", 0)) > up_to_id]
+        return {"count": len(self.pending_triggers), "triggers": list(self.pending_triggers)}
+
+    async def get_recipes(
+        self,
+        query: str,
+        *,
+        meta: int | None = None,
+        mode: str = "crafting",
+        handler: str | None = None,
+        max_recipes: int = 8,
+        max_items: int = 5,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        key = str(query).strip().lower()
+        if key in self.recipe_catalog:
+            return copy.deepcopy(self.recipe_catalog[key])
+        return {
+            "available": True,
+            "source": "nei",
+            "query": query,
+            "mode": mode,
+            "matchedItems": [{"item": "minecraft:chest", "meta": 0, "count": 1, "displayName": "Chest"}],
+            "recipeCount": 1,
+            "recipes": [
+                {
+                    "handlerName": "Shaped Crafting",
+                    "handlerId": "codechicken.nei.recipe.ShapedRecipeHandler",
+                    "recipeIndex": 0,
+                    "isCraftingTable": True,
+                    "outputs": [{"item": "minecraft:chest", "meta": 0, "count": 1, "displayName": "Chest"}],
+                    "ingredients": [
+                        {
+                            "item": "minecraft:planks",
+                            "meta": 0,
+                            "count": 1,
+                            "displayName": "Oak Wood Planks",
+                            "gridSlot": 1,
+                            "alternatives": [
+                                {"item": "minecraft:planks", "meta": 0, "displayName": "Oak Wood Planks"},
+                                {"item": "minecraft:planks", "meta": 1, "displayName": "Spruce Wood Planks"},
+                            ],
+                        }
+                    ],
+                    "others": [],
+                    "gridSpec": "1=minecraft:planks:0,2=minecraft:planks:0,3=minecraft:planks:0,4=minecraft:planks:0,6=minecraft:planks:0,7=minecraft:planks:0,8=minecraft:planks:0,9=minecraft:planks:0",
+                }
+            ],
+        }
 
     async def set_paused(self, paused: bool, *, timeout: float | None = None) -> dict[str, Any]:
         self.paused_calls.append(bool(paused))
@@ -413,32 +488,84 @@ class FakeSkillClient:
         if name == "interact_block":
             key = _pos_key(raw.get("pos"))
             wanted = self.interact_gui
+            opened_station = False
             for block in self.state.get("nearbyBlocks", []):
                 if _pos_key(block.get("pos")) != key:
                     continue
                 block_id = str(block.get("block", "")).lower()
                 if block_id.endswith("crafting_table"):
                     wanted = "table"
+                    opened_station = True
                     break
                 if "chest" in block_id and "ender_chest" not in block_id:
                     wanted = "chest"
+                    opened_station = True
                     break
+            held_slot = int(self.state["player"].get("heldSlot", 0))
+            held = self.player_items.get(held_slot)
+            if (
+                not opened_station
+                and raw.get("side") == 1
+                and held is not None
+                and str(held.get("item", "")).lower() in ("minecraft:dirt", "minecraft:cobblestone", "minecraft:planks", "minecraft:netherrack")
+                and isinstance(raw.get("pos"), list)
+            ):
+                bx, by, bz = int(raw["pos"][0]), int(raw["pos"][1]) + 1, int(raw["pos"][2])
+                self.state["nearbyBlocks"].append(
+                    make_block(held["item"], int(held.get("meta", 0)), held["displayName"], (bx, by, bz), 1.0, tier=2, tier_name="TERRAIN", solid=True)
+                )
+                self.state["player"]["pos"][1] = float(by) + 1.0 + 1.62
+                return self._ok({"interacted": True, "placed": [bx, by, bz]})
             self._open_gui(wanted)
             return self._ok({"interacted": True})
 
         if name == "screenshot":
+            self._shot_seq += 1
+            out_path = str(raw.get("outputPath") or "ai-brain/runtime/latest_view.png")
+            try:
+                from pathlib import Path
+
+                p = Path(out_path)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
+            except OSError:
+                pass
             return self._ok(
                 {
-                    "path": str(raw.get("outputPath") or "ai-brain/runtime/latest_view.png"),
+                    "path": out_path,
                     "width": 1280,
                     "height": 720,
                     "originalWidth": 1920,
                     "originalHeight": 1080,
                     "scaled": True,
                     "bytes": 16384,
+                    "frameSeq": self._shot_seq,
+                    "sha256": "0" * 64,
+                    "identicalToPrevious": self._shot_seq > 1,
                     "inWorld": bool(self.state.get("inWorld", True)),
                     "guiOpen": self.gui_kind is not None,
                     "guiClass": self.state.get("openGui", {}).get("guiClass"),
+                }
+            )
+
+        if name == "gui_click":
+            return self._ok({"mode": "mouse", "x": raw.get("x", 0), "y": raw.get("y", 0)})
+
+        if name == "attack_entity":
+            return self._ok({"entityId": raw.get("entityId") or 7, "entityName": "Zombie", "distance": 2.4})
+
+        if name == "quest_action":
+            return self._ok({"op": raw.get("op"), "questId": raw.get("questId"), "dispatched": True})
+
+        if name == "send_chat":
+            msg = str(raw.get("message", ""))
+            self.sent_chats.append(msg)
+            return self._ok(
+                {
+                    "sent": True,
+                    "message": msg,
+                    "isCommand": msg.startswith("/"),
+                    "clientHandled": False,
                 }
             )
 
@@ -912,6 +1039,19 @@ class FakeSkillClient:
         if gain:
             player = self.state["player"]
             player["food"] = min(20, int(player["food"]) + int(gain))
+        if item.get("isFoodContainer"):
+            contents = list(item.get("lunchbagContents") or [])
+            if contents:
+                first_entry = dict(contents[0])
+                c_count = int(first_entry.get("count", 1)) - 1
+                if c_count > 0:
+                    first_entry["count"] = c_count
+                    contents[0] = first_entry
+                else:
+                    contents.pop(0)
+                item["lunchbagContents"] = contents
+                item["isFood"] = bool(contents)
+            return self._ok({"used": True})
         count = int(item.get("count", 1))
         if count > 1:
             item["count"] = count - 1

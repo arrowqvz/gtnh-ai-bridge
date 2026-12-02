@@ -34,12 +34,15 @@ from brain.schemas import (
     ItemInfo,
     LookAtParams,
     MoveStepParams,
+    OpenGuiInfo,
     PauseReason,
     ProtocolError,
     SelectHotbarParams,
+    SendChatParams,
     StateSnapshot,
     StopAllParams,
     WindowClickBatchParams,
+    WindowClickParams,
     build_action_request,
     parse_action_params,
     parse_server_message,
@@ -58,6 +61,10 @@ EXAMPLE_PARAMS = {
     ActionName.OPEN_INVENTORY: {},
     ActionName.CLOSE_GUI: {},
     ActionName.SCREENSHOT: {"maxDimension": 1280},
+    ActionName.GUI_CLICK: {"x": 0.5, "y": 0.5, "normalized": True},
+    ActionName.ATTACK_ENTITY: {"maxRange": 4.0},
+    ActionName.QUEST_ACTION: {"op": "claim", "questId": "AAAAAAAAAAAAAAAAAAAAAA=="},
+    ActionName.SEND_CHAT: {"message": "/home"},
     ActionName.STOP_ALL: {"reason": "test"},
 }
 
@@ -85,7 +92,7 @@ def test_enums_match_protocol_schema(protocol_schema):
     assert {member.value for member in HitType} == set(
         definitions["CrosshairInfo"]["properties"]["hitType"]["enum"]
     )
-    assert len(ActionName) == 12
+    assert len(ActionName) == 16
 
 
 @pytest.mark.parametrize(
@@ -345,3 +352,72 @@ def test_action_request_uses_fresh_req_ids_uniqueness():
     second = build_action_request("b", ActionName.STOP_ALL)
     assert first.req_id != second.req_id
     assert first.cmd is Command.ACTION
+
+
+def test_window_click_hotbar_buttons_and_v131_item_gui_fields():
+    swap = WindowClickParams(slot=12, button=8, mode=2)
+    assert swap.to_params() == {"slot": 12, "button": 8, "mode": 2}
+    with pytest.raises(ValidationError):
+        WindowClickParams(slot=12, button=9, mode=2)
+
+    tic_tool = ItemInfo.model_validate(
+        {
+            "item": "TConstruct:pickaxe",
+            "meta": 0,
+            "count": 1,
+            "displayName": "Flint Pickaxe",
+            "tinkersHarvestLevel": 1,
+            "tinkersToolLevel": 2,
+            "tinkersToolXp": 42,
+            "tinkersBroken": True,
+            "tinkersModifiers": 3,
+        }
+    )
+    assert tic_tool.tinkers_harvest_level == 1
+    assert tic_tool.tinkers_tool_level == 2
+    assert tic_tool.tinkers_tool_xp == 42
+    assert tic_tool.tinkers_broken is True
+    assert tic_tool.tinkers_modifiers == 3
+
+    lunchbag = ItemInfo.model_validate(
+        {
+            "item": "SpiceOfLife:lunchbag",
+            "meta": 0,
+            "count": 1,
+            "displayName": "Lunch Bag",
+            "isFood": True,
+            "isFoodContainer": True,
+            "lunchbagContents": [{"item": "minecraft:bread", "meta": 0, "count": 2, "displayName": "Bread"}],
+        }
+    )
+    assert lunchbag.is_food_container is True
+    assert len(lunchbag.lunchbag_contents) == 1
+
+    gui = OpenGuiInfo.model_validate(
+        {
+            "isOpen": True,
+            "windowId": 4,
+            "guiClass": "tconstruct.tools.gui.ToolStationGui",
+            "guiMeta": {"stationKind": "tinkers_tool_station", "isTinkersGui": True},
+            "containerSlots": [
+                {
+                    "slotNumber": 0,
+                    "isPlayerInventory": False,
+                    "isPhantom": True,
+                    "slotGroup": "filter",
+                    "item": None,
+                }
+            ],
+        }
+    )
+    assert gui.gui_meta == {"stationKind": "tinkers_tool_station", "isTinkersGui": True}
+    assert gui.container_slots[0].is_phantom is True
+    assert gui.container_slots[0].slot_group == "filter"
+
+    chat = SendChatParams(message="  /home  ")
+    assert chat.to_params() == {"message": "/home"}
+    with pytest.raises(ValidationError):
+        SendChatParams(message="hello\n/op")
+    with pytest.raises(ValidationError):
+        SendChatParams(message="a" * 101)
+    assert Command.GET_RECIPES.value == "get_recipes"

@@ -230,6 +230,10 @@ class BridgeClient:
         return f"{self.http_url}/quests"
 
     @property
+    def recipes_url(self) -> str:
+        return f"{self.http_url}/recipes"
+
+    @property
     def screenshot_url(self) -> str:
         return f"{self.http_url}/screenshot"
 
@@ -485,24 +489,34 @@ class BridgeClient:
         self,
         *,
         radius: int | None = None,
+        y_radius: int | None = None,
         max_blocks: int | None = None,
         only_wood: bool | None = None,
+        block_filter: str | None = None,
+        ore_quota: int | None = None,
         timeout: float | None = None,
     ) -> StateSnapshot:
         """``get_state`` — full validated :class:`StateSnapshot`.
 
-        ``radius`` / ``max_blocks`` (wire: ``maxBlocks``) / ``only_wood`` (wire:
-        ``onlyWood``, 1.2.0) are only sent when specified so the client mod
-        keeps its configured defaults otherwise.
+        ``radius`` / ``y_radius`` (wire: ``yRadius``, 1.3.2) / ``max_blocks`` (wire:
+        ``maxBlocks``) / ``only_wood`` (wire: ``onlyWood``, 1.2.0) / ``block_filter``
+        (wire: ``blockFilter``, 1.3.0) / ``ore_quota`` (wire: ``oreQuota``, 1.3.0) are
+        only sent when specified so the client mod keeps its configured defaults otherwise.
         """
 
         params: dict[str, Any] = {}
         if radius is not None:
             params["radius"] = int(radius)
+        if y_radius is not None:
+            params["yRadius"] = int(y_radius)
         if max_blocks is not None:
             params["maxBlocks"] = int(max_blocks)
         if only_wood is not None:
             params["onlyWood"] = bool(only_wood)
+        if block_filter is not None:
+            params["blockFilter"] = str(block_filter)
+        if ore_quota is not None:
+            params["oreQuota"] = int(ore_quota)
         response = await self.request(
             Command.GET_STATE, params=params or None, timeout=timeout
         )
@@ -515,8 +529,11 @@ class BridgeClient:
         self,
         *,
         radius: int | None = None,
+        y_radius: int | None = None,
         max_blocks: int | None = None,
         only_wood: bool | None = None,
+        block_filter: str | None = None,
+        ore_quota: int | None = None,
         timeout: float | None = None,
     ) -> BridgeResponse:
         """``get_state`` without validation, e.g. to inspect a rejected answer."""
@@ -524,16 +541,68 @@ class BridgeClient:
         params: dict[str, Any] = {}
         if radius is not None:
             params["radius"] = int(radius)
+        if y_radius is not None:
+            params["yRadius"] = int(y_radius)
         if max_blocks is not None:
             params["maxBlocks"] = int(max_blocks)
         if only_wood is not None:
             params["onlyWood"] = bool(only_wood)
+        if block_filter is not None:
+            params["blockFilter"] = str(block_filter)
+        if ore_quota is not None:
+            params["oreQuota"] = int(ore_quota)
         return await self.request(Command.GET_STATE, params=params or None, timeout=timeout)
 
     async def get_quests(self, *, timeout: float | None = None) -> dict[str, Any]:
         """``get_quests`` (1.1.0) — BetterQuesting progress over the WebSocket."""
 
         response = await self.request(Command.GET_QUESTS, timeout=timeout)
+        response.require_ok()
+        self._apply_state(response.paused, response.pause_reason, None)
+        return response.data or {}
+
+    async def get_recipes(
+        self,
+        query: str,
+        *,
+        meta: int | None = None,
+        mode: str = "crafting",
+        handler: str | None = None,
+        max_recipes: int = 8,
+        max_items: int = 5,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """``get_recipes`` (1.3.2) — read-only NEI / crafting recipe lookup (works while paused)."""
+
+        params: dict[str, Any] = {
+            "query": str(query),
+            "mode": str(mode),
+            "maxRecipes": int(max_recipes),
+            "maxItems": int(max_items),
+        }
+        if meta is not None:
+            params["meta"] = int(meta)
+        if handler:
+            params["handler"] = str(handler)
+        response = await self.request(Command.GET_RECIPES, params=params, timeout=timeout)
+        response.require_ok()
+        self._apply_state(response.paused, response.pause_reason, None)
+        return response.data or {}
+
+    async def get_triggers(self, *, ack: bool = False, timeout: float | None = None) -> dict[str, Any]:
+        """``get_triggers`` (1.3.0) — queued in-game ``/ai`` instructions."""
+
+        params = {"ack": True} if ack else None
+        response = await self.request(Command.GET_TRIGGERS, params=params, timeout=timeout)
+        response.require_ok()
+        self._apply_state(response.paused, response.pause_reason, None)
+        return response.data or {}
+
+    async def ack_triggers(self, *, up_to_id: int | None = None, timeout: float | None = None) -> dict[str, Any]:
+        """``ack_triggers`` (1.3.0) — clear acknowledged in-game ``/ai`` instructions."""
+
+        params = {"upToId": int(up_to_id)} if up_to_id is not None else None
+        response = await self.request(Command.ACK_TRIGGERS, params=params, timeout=timeout)
         response.require_ok()
         self._apply_state(response.paused, response.pause_reason, None)
         return response.data or {}

@@ -6,7 +6,7 @@ plugins {
 }
 
 group = 'com.gtnh.aibridge'
-version = '1.2.0'
+version = '1.3.2'
 description = 'Client-side only AI takeover bridge for GTNH / Minecraft 1.7.10'
 
 // Gradle itself runs on the locally installed Java 17, while the mod is always compiled

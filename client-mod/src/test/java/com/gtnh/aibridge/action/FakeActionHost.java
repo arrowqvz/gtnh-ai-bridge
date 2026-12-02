@@ -52,6 +52,7 @@ final class FakeActionHost implements ActionHost {
     private final java.util.Set<String> replaceableBlocks = new java.util.HashSet<String>();
 
     boolean inWorld = true;
+    boolean inWater;
     double eyeX = 0.5D;
     double eyeY = 1.62D;
     double eyeZ = 0.5D;
@@ -78,6 +79,21 @@ final class FakeActionHost implements ActionHost {
     String requestedScreenshotPath;
     int requestedScreenshotMaxDim;
     RuntimeException screenshotFailure;
+
+    // ------------------------------------------------------------------
+    // 1.3.0 action fakes (gui_click, attack_entity, quest_action)
+    // ------------------------------------------------------------------
+    double lastGuiX;
+    double lastGuiY;
+    boolean lastGuiNormalized;
+    int lastGuiButton;
+    Integer lastGuiKeyCode;
+    Integer lastAttackEntityId;
+    double lastAttackMaxRange;
+    String lastQuestOp;
+    String lastQuestId;
+    int lastQuestTaskIndex;
+    String lastChatMessage;
 
     // ------------------------------------------------------------------
     // Container GUI state
@@ -272,6 +288,11 @@ final class FakeActionHost implements ActionHost {
     @Override
     public boolean isInWorld() {
         return inWorld;
+    }
+
+    @Override
+    public boolean isInWater() {
+        return inWater;
     }
 
     @Override
@@ -547,5 +568,65 @@ final class FakeActionHost implements ActionHost {
             this.activeScreenshotId = null;
         }
         calls.add("cancelScreenshot(" + captureId + ")");
+    }
+
+    @Override
+    public JsonObject guiClick(
+            double x,
+            double y,
+            boolean normalized,
+            int button,
+            Integer keyCode,
+            Character keyChar) {
+        this.lastGuiX = x;
+        this.lastGuiY = y;
+        this.lastGuiNormalized = normalized;
+        this.lastGuiButton = button;
+        this.lastGuiKeyCode = keyCode;
+        calls.add("guiClick(" + x + "," + y + "," + normalized + "," + button + "," + keyCode + ")");
+        JsonObject out = new JsonObject();
+        out.addProperty("mode", keyCode != null || keyChar != null ? "key" : "mouse");
+        out.addProperty("x", x);
+        out.addProperty("y", y);
+        out.addProperty("button", button);
+        return out;
+    }
+
+    @Override
+    public JsonObject attackEntity(Integer entityId, double maxRange) {
+        this.lastAttackEntityId = entityId;
+        this.lastAttackMaxRange = maxRange;
+        calls.add("attackEntity(" + entityId + "," + maxRange + ")");
+        JsonObject out = new JsonObject();
+        out.addProperty("entityId", entityId == null ? 99 : entityId.intValue());
+        out.addProperty("entityName", "Zombie");
+        out.addProperty("distance", 2.5D);
+        return out;
+    }
+
+    @Override
+    public JsonObject questAction(String op, String questId, int taskIndex) {
+        this.lastQuestOp = op;
+        this.lastQuestId = questId;
+        this.lastQuestTaskIndex = taskIndex;
+        calls.add("questAction(" + op + "," + questId + "," + taskIndex + ")");
+        JsonObject out = new JsonObject();
+        out.addProperty("op", op);
+        out.addProperty("questId", questId);
+        out.addProperty("taskIndex", taskIndex);
+        out.addProperty("dispatched", true);
+        return out;
+    }
+
+    @Override
+    public JsonObject sendChatMessage(String message) {
+        this.lastChatMessage = message;
+        calls.add("sendChatMessage(" + message + ")");
+        JsonObject out = new JsonObject();
+        out.addProperty("sent", true);
+        out.addProperty("message", message);
+        out.addProperty("isCommand", message != null && message.startsWith("/"));
+        out.addProperty("clientHandled", false);
+        return out;
     }
 }

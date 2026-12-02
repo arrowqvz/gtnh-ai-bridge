@@ -30,9 +30,11 @@ from __future__ import annotations
 # ---------------------------------------------------------------------------
 
 import asyncio
+import datetime as _dt
 import importlib.util
 import json
 import math
+import shutil
 import subprocess
 import sys
 import time
@@ -166,6 +168,14 @@ EYE_HEIGHT = 1.62
 
 #: Default PNG destination written by ``python skills_cli.py screenshot`` (1.2.0).
 DEFAULT_SCREENSHOT_PATH = AI_BRAIN_DIR / "runtime" / "latest_view.png"
+#: Directory holding unique timestamped screenshots so multimodal callers never reuse cached views (1.3.0).
+DEFAULT_SCREENSHOT_DIR = AI_BRAIN_DIR / "runtime" / "shots"
+#: Persistent custom macro skills registry (1.3.0).
+DEFAULT_MACROS_PATH = AI_BRAIN_DIR / "custom_skills.json"
+#: Local rolling memory file (ignored by git).
+DEFAULT_MEMORY_PATH = WORKSPACE_ROOT / "AGENT_MEMORY.md"
+#: Persistent cooldown cache for Spice of Life diminishing-return foods (1.3.1).
+DEFAULT_FOOD_COOLDOWN_PATH = AI_BRAIN_DIR / "runtime" / "food_cooldown.json"
 
 #: Registry ids / substrings that identify raw wood logs (excluding crafted wood).
 LOG_KEYWORDS: tuple[str, ...] = ("_log", ":log", "log2", "log_", "rubwood")
@@ -212,7 +222,122 @@ BASE_BLOCK_KEYWORDS: tuple[str, ...] = (
     "barrel",
     "drawer",
     "anvil",
+    "toolstation",
+    "tconstruct:",
+    "partbuilder",
+    "stenciltable",
 )
+
+#: Exact short registry names (after ``:``) of non-colliding plants/decorations treated as passable.
+PASSABLE_PLANT_EXACT: frozenset[str] = frozenset(
+    {
+        "tallgrass",
+        "double_plant",
+        "yellow_flower",
+        "red_flower",
+        "deadbush",
+        "sapling",
+        "reeds",
+        "sugar_cane",
+        "wheat",
+        "carrots",
+        "potatoes",
+        "nether_wart",
+        "cocoa",
+        "vine",
+        "waterlily",
+        "torch",
+        "redstone_torch",
+        "unlit_redstone_torch",
+        "carpet",
+        "rail",
+        "golden_rail",
+        "detector_rail",
+        "activator_rail",
+        "snow_layer",
+        "redstone_wire",
+        "lever",
+        "wooden_button",
+        "stone_button",
+        "standing_sign",
+        "wall_sign",
+        "brown_mushroom",
+        "red_mushroom",
+    }
+)
+
+#: Substring tokens in modded plant ids that are non-colliding when no solid full-block token is present.
+PASSABLE_PLANT_SUBSTRINGS: tuple[str, ...] = (
+    "tallgrass",
+    "shortgrass",
+    "double_plant",
+    "flower",
+    "fern",
+    "sapling",
+    "deadbush",
+    "shrub",
+    "sugar_cane",
+    "reeds",
+    "weed",
+)
+
+#: Full-block exclusions so passable-plant heuristics never misclassify grass blocks or leaves.
+SOLID_BLOCK_EXCLUSIONS: tuple[str, ...] = (
+    "grass_block",
+    "leaves",
+    "leaf",
+    "hay",
+    "log",
+    "wood",
+    "plank",
+    "chest",
+    "barrel",
+    "table",
+    "stone",
+    "dirt",
+    "sand",
+    "gravel",
+    "clay",
+    "ore",
+    "brick",
+    "slab",
+    "stair",
+    "fence",
+    "wall",
+    "door",
+)
+
+#: Low-value drops skipped at water edges by ``_collect_drops`` unless ``allow_water=True``.
+LOW_VALUE_DROPS: tuple[str, ...] = (
+    "sapling",
+    "leaves",
+    "leaf",
+    "stick",
+    "seeds",
+    "tallgrass",
+    "flower",
+)
+
+#: Station kind -> ``(blockFilter, matchTokens)`` for multiplayer-resilient discovery.
+STATION_FILTERS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "crafting_table": ("crafting_table,workbench", ("crafting_table", "workbench")),
+    "furnace": ("furnace", ("furnace",)),
+    "chest": ("chest,ironchest,barrel,drawer,crate", ("chest", "ironchest", "barrel", "drawer", "crate")),
+    "tinkers": (
+        "toolstation,tconstruct,partbuilder,stenciltable,toolforge,craftingstation",
+        (
+            "toolstation",
+            "toolforge",
+            "partbuilder",
+            "part_builder",
+            "stenciltable",
+            "stencil_table",
+            "patternchest",
+            "craftingstation",
+            "tconstruct:",
+        ),
+    ),
+}
 
 #: Food items that are never safe to eat (they poison / are useless).
 UNSAFE_FOODS: tuple[str, ...] = (
@@ -288,6 +413,47 @@ GT_METATOOL_ID = "gregtech:gt.metatool.01"
 
 #: Blocks mined away to unblock the line of sight to a log.
 LEAF_KEYWORDS: tuple[str, ...] = ("leaves", "leaf")
+
+#: Foliage that can be cleared if blocking movement when stuck (never dirt/grass/stone).
+CLEARABLE_FOLIAGE_KEYWORDS: tuple[str, ...] = (
+    "leaves",
+    "leaf",
+    "vine",
+    "tallgrass",
+    "double_plant",
+    "web",
+    "deadbush",
+)
+
+#: Terrain blocks strictly protected from accidental excavation during chop_tree.
+PROTECTED_TERRAIN_KEYWORDS: tuple[str, ...] = (
+    "dirt",
+    "grass",
+    "stone",
+    "cobblestone",
+    "gravel",
+    "sand",
+    "clay",
+    "bedrock",
+)
+
+#: Safe temporary scaffold items usable for reaching overhead canopy logs.
+SAFE_SCAFFOLD_IDS: tuple[str, ...] = (
+    "minecraft:dirt",
+    "minecraft:cobblestone",
+    "minecraft:netherrack",
+    "minecraft:planks",
+)
+
+#: Surface resource keywords surfaced in status & scan.
+SURFACE_RESOURCE_KEYWORDS: tuple[str, ...] = (
+    "gravel",
+    "clay",
+    "water",
+    "garden",
+    "reeds",
+    "sugar_cane",
+)
 
 #: Items collected after a tree is felled.
 DROP_KEYWORDS: tuple[str, ...] = ("log", "wood", "sapling", "stick", "apple")
@@ -435,9 +601,20 @@ def is_base_block(block: BlockInfo) -> bool:
     return any(keyword in haystack for keyword in BASE_BLOCK_KEYWORDS)
 
 
-def is_food_item(item: ItemInfo) -> bool:
-    """``True`` when the stack is edible (``isFood`` or a known food)."""
+def is_food_container_item(item: ItemInfo) -> bool:
+    """``True`` for Spice of Life lunch bags / lunch boxes."""
 
+    id_low = item.item.lower()
+    return item.is_food_container or "lunchbag" in id_low or "lunchbox" in id_low
+
+
+def is_food_item(item: ItemInfo) -> bool:
+    """``True`` when the stack is edible (``isFood``, non-empty lunchbag, or known food)."""
+
+    if is_food_container_item(item):
+        if item.lunchbag_contents:
+            return True
+        return bool(item.is_food)
     if item.is_food:
         return True
     identifier = item.item.lower()
@@ -452,8 +629,52 @@ def is_safe_food(item: ItemInfo) -> bool:
 
     if not is_food_item(item):
         return False
+    if is_food_container_item(item) and item.lunchbag_contents:
+        return any(
+            not any(
+                keyword in f"{entry.get('item', '')} {entry.get('displayName', '')}".lower()
+                for keyword in UNSAFE_FOODS
+            )
+            for entry in item.lunchbag_contents
+        )
     haystack = f"{item.item} {item.display_name}".lower()
     return not any(keyword in haystack for keyword in UNSAFE_FOODS)
+
+
+def is_low_value_drop(item: ItemInfo | None) -> bool:
+    """``True`` for saplings/seeds/sticks/foliage that shouldn't risk water hazards."""
+
+    if item is None:
+        return False
+    haystack = f"{item.item} {item.display_name}".lower()
+    return any(keyword in haystack for keyword in LOW_VALUE_DROPS)
+
+
+def is_passable_block(block: BlockInfo | None) -> bool:
+    """``True`` for air, non-solid blocks, and non-colliding plants/decorations."""
+
+    if block is None:
+        return True
+    if block.solid is False:
+        return True
+    id_low = block.block.lower()
+    short = id_low.split(":", 1)[-1]
+    if short in PASSABLE_PLANT_EXACT:
+        return True
+    if short == "grass":
+        return False
+    disp_low = (block.display_name or "").lower()
+    if any(excl in short for excl in SOLID_BLOCK_EXCLUSIONS):
+        return False
+    if "flower" in disp_low and "pot" in disp_low:
+        return False
+    return any(tok in short for tok in PASSABLE_PLANT_SUBSTRINGS)
+
+
+def is_blocking_block(block: BlockInfo | None) -> bool:
+    """``True`` when *block* physically impedes walking through its cell."""
+
+    return block is not None and not is_passable_block(block)
 
 
 def is_pickup_item(item: ItemInfo | None) -> bool:
@@ -464,14 +685,142 @@ def is_pickup_item(item: ItemInfo | None) -> bool:
 
 
 def item_has_durability(item: ItemInfo) -> bool:
+    if item.tinkers_broken:
+        return False
     return item.durability_remaining is None or item.durability_remaining > 0
 
 
 def is_axe(item: ItemInfo) -> bool:
+    if item.tinkers_broken:
+        return False
+    if "axe" in [cls.lower() for cls in item.tool_classes]:
+        return True
     haystack = f"{item.item} {item.display_name}".lower()
     if "pickaxe" in haystack:
         return False
-    return "axe" in haystack or "hatchet" in haystack
+    return any(tok in haystack for tok in ("axe", "hatchet", "lumberaxe", "mattock"))
+
+
+def is_pickaxe(item: ItemInfo) -> bool:
+    if item.tinkers_broken:
+        return False
+    if "pickaxe" in [cls.lower() for cls in item.tool_classes]:
+        return True
+    haystack = f"{item.item} {item.display_name}".lower()
+    if "pickaxe" in haystack or "mattock" in haystack:
+        return True
+    return "tconstruct" in haystack and "hammer" in haystack
+
+
+def is_shovel(item: ItemInfo) -> bool:
+    if item.tinkers_broken:
+        return False
+    if "shovel" in [cls.lower() for cls in item.tool_classes]:
+        return True
+    haystack = f"{item.item} {item.display_name}".lower()
+    return any(tok in haystack for tok in ("shovel", "spade", "excavator", "mattock"))
+
+
+def is_sword(item: ItemInfo) -> bool:
+    if item.tinkers_broken:
+        return False
+    haystack = f"{item.item} {item.display_name}".lower()
+    return any(
+        tok in haystack
+        for tok in ("sword", "blade", "dagger", "rapier", "cutlass", "cleaver", "frypan")
+    )
+
+
+def is_surface_resource_block(block: BlockInfo) -> bool:
+    haystack = f"{block.block} {block.display_name}".lower()
+    return any(keyword in haystack for keyword in SURFACE_RESOURCE_KEYWORDS)
+
+
+def is_foliage_block(block: BlockInfo | None) -> bool:
+    if block is None:
+        return False
+    haystack = f"{block.block} {block.display_name}".lower()
+    return any(keyword in haystack for keyword in CLEARABLE_FOLIAGE_KEYWORDS)
+
+
+def is_protected_terrain(block: BlockInfo | None) -> bool:
+    if block is None:
+        return False
+    id_low = block.block.lower()
+    name_part = id_low.split(":", 1)[-1]
+    return any(name_part == kw or name_part.endswith("_" + kw) for kw in PROTECTED_TERRAIN_KEYWORDS)
+
+
+def required_tool_for_block(block: BlockInfo | None) -> str | None:
+    """Return ``'axe' | 'pickaxe' | 'shovel' | None`` from Forge metadata + block name."""
+
+    if block is None:
+        return None
+    if block.harvest_tool:
+        tool = block.harvest_tool.strip().lower()
+        if tool in ("axe", "pickaxe", "shovel"):
+            return tool
+    if is_log_block(block):
+        return "axe"
+    haystack = f"{block.block} {block.display_name}".lower()
+    if any(k in haystack for k in ("plank", "chest", "crafting_table", "workbench", "door", "fence", "ladder", "sign")):
+        return "axe"
+    if any(k in haystack for k in ("gravel", "dirt", "grass", "sand", "clay", "snow", "soul_sand", "mycelium")):
+        return "shovel"
+    if any(k in haystack for k in ("stone", "cobble", "ore", "furnace", "brick", "obsidian", "iron", "steel", "bronze", "machine", "gregtech:")):
+        return "pickaxe"
+    return None
+
+
+def _tool_rank(item: ItemInfo, tool_kind: str, held_slot: int | None) -> tuple[int, int, int, int, int]:
+    harvest = item.harvest_levels.get(tool_kind, -1)
+    if harvest < 0 and item.tinkers_harvest_level is not None:
+        harvest = item.tinkers_harvest_level
+    if harvest < 0:
+        name = f"{item.item} {item.display_name}".lower()
+        if any(m in name for m in ("diamond", "steel", "cobalt", "manyullyn", "titanium")):
+            harvest = 3
+        elif any(m in name for m in ("iron", "bronze", "invar")):
+            harvest = 2
+        elif any(m in name for m in ("stone", "flint")):
+            harvest = 1
+        elif any(m in name for m in ("wood", "gold")):
+            harvest = 0
+    low_durability_penalty = 0 if (item.durability_remaining is None or item.durability_remaining > 2) else -1
+    tic_level = item.tinkers_tool_level or 0
+    in_hotbar = 1 if (item.slot is not None and item.slot < 9) else 0
+    is_held = 1 if (held_slot is not None and item.slot == held_slot) else 0
+    return (low_durability_penalty, harvest, tic_level, in_hotbar, is_held)
+
+
+def choose_best_tool(state: StateSnapshot, tool_kind: str) -> ItemInfo | None:
+    """Select the highest-tier unbroken tool matching *tool_kind* from inventory."""
+
+    if state.inventory is None:
+        return None
+    matchers = {
+        "axe": is_axe,
+        "pickaxe": is_pickaxe,
+        "shovel": is_shovel,
+        "sword": is_sword,
+    }
+    matcher = matchers.get(tool_kind.lower())
+    if matcher is None:
+        return None
+    candidates = [
+        item for item in state.inventory.slots if matcher(item) and item_has_durability(item)
+    ]
+    if not candidates:
+        return None
+    held_slot = state.player.held_slot if state.player else None
+    candidates.sort(
+        key=lambda item: (
+            _tool_rank(item, tool_kind.lower(), held_slot),
+            -(item.slot if item.slot is not None else 999),
+        ),
+        reverse=True,
+    )
+    return candidates[0]
 
 
 def is_gt_tool_alias(query: str) -> bool:
@@ -602,6 +951,67 @@ RECIPES: dict[str, Recipe] = {
     "bed": Recipe(
         "bed",
         {4: "planks", 5: "planks", 6: "planks", 7: "wool", 8: "wool", 9: "wool"},
+        station="table",
+    ),
+    "slab": Recipe("slab", {7: "planks", 8: "planks", 9: "planks"}, station="table"),
+    "door": Recipe(
+        "door",
+        {1: "planks", 2: "planks", 4: "planks", 5: "planks", 7: "planks", 8: "planks"},
+        station="table",
+    ),
+    "ladder": Recipe(
+        "ladder",
+        {1: "stick", 3: "stick", 4: "stick", 5: "stick", 6: "stick", 7: "stick", 9: "stick"},
+        station="table",
+    ),
+    "fence": Recipe(
+        "fence",
+        {4: "planks", 5: "stick", 6: "planks", 7: "planks", 8: "stick", 9: "planks"},
+        station="table",
+    ),
+    "trapdoor": Recipe(
+        "trapdoor",
+        {4: "planks", 5: "planks", 6: "planks", 7: "planks", 8: "planks", 9: "planks"},
+        station="table",
+    ),
+    "clay_block": Recipe(
+        "clay_block",
+        {1: "clay_ball", 2: "clay_ball", 3: "clay_ball", 4: "clay_ball"},
+        station="inventory",
+    ),
+    "brick_block": Recipe(
+        "brick_block",
+        {1: "minecraft:brick", 2: "minecraft:brick", 3: "minecraft:brick", 4: "minecraft:brick"},
+        station="inventory",
+    ),
+    "flint_pickaxe": Recipe(
+        "flint_pickaxe",
+        {1: "flint", 2: "flint", 3: "flint", 5: "stick", 8: "stick"},
+        station="table",
+    ),
+    "flint_axe": Recipe(
+        "flint_axe",
+        {1: "flint", 2: "flint", 4: "flint", 5: "stick", 8: "stick"},
+        station="table",
+    ),
+    "flint_shovel": Recipe(
+        "flint_shovel",
+        {2: "flint", 5: "stick", 8: "stick"},
+        station="table",
+    ),
+    "flint_sword": Recipe(
+        "flint_sword",
+        {2: "flint", 5: "flint", 8: "stick"},
+        station="table",
+    ),
+    "iron_plate": Recipe(
+        "iron_plate",
+        {1: "Hammer", 4: "iron_ingot", 7: "iron_ingot"},
+        station="table",
+    ),
+    "iron_rod": Recipe(
+        "iron_rod",
+        {1: "File", 4: "iron_ingot"},
         station="table",
     ),
 }
@@ -759,8 +1169,36 @@ INVENTORY_LAYOUT = GuiLayout("inventory", 0, (1, 2, 3, 4), main_start=9, hotbar_
 TABLE_LAYOUT = GuiLayout("table", 0, tuple(range(1, 10)), main_start=10, hotbar_start=37)
 
 
+def tinkers_gui_kind(open_gui: OpenGuiInfo | None) -> str | None:
+    """Return canonical Tinkers station kind when *open_gui* is a Tinkers Construct screen."""
+
+    if open_gui is None or not open_gui.is_open:
+        return None
+    if open_gui.gui_meta and open_gui.gui_meta.get("isTinkersGui"):
+        kind = open_gui.gui_meta.get("stationKind")
+        return str(kind) if kind else "tinkers"
+    gui_class = (open_gui.gui_class or "").lower()
+    if "partcrafter" in gui_class:
+        return "tinkers_part_builder"
+    if "toolforge" in gui_class:
+        return "tinkers_tool_forge"
+    if "toolstation" in gui_class:
+        return "tinkers_tool_station"
+    if "stenciltable" in gui_class:
+        return "tinkers_stencil_table"
+    if "patternchest" in gui_class:
+        return "tinkers_pattern_chest"
+    return None
+
+
+def is_tinkers_gui(open_gui: OpenGuiInfo | None) -> bool:
+    return tinkers_gui_kind(open_gui) is not None
+
+
 def layout_for_open_gui(open_gui: OpenGuiInfo | None) -> GuiLayout | None:
     if open_gui is None or not open_gui.is_open:
+        return None
+    if is_tinkers_gui(open_gui):
         return None
     gui_class = (open_gui.gui_class or "").lower()
     if "crafting" in gui_class or "workbench" in gui_class:
@@ -866,9 +1304,17 @@ def build_status_data(state: StateSnapshot, radius: int) -> dict[str, Any]:
         "blocks": {
             "interactive": [],
             "wood": [],
+            "surface": [],
         },
         "drops": [],
         "cursor": None,
+        "heldItem": None,
+        "offhandItem": None,
+        "armor": [],
+        "triggers": {
+            "pending": state.pending_trigger_count,
+            "latest": state.latest_trigger,
+        },
         "inventory": [],
     }
     if player is not None:
@@ -912,8 +1358,21 @@ def build_status_data(state: StateSnapshot, radius: int) -> dict[str, Any]:
                     "dist": block.dist,
                 }
             )
+        elif is_surface_resource_block(block):
+            data["blocks"]["surface"].append(
+                {
+                    "block": block.block,
+                    "meta": block.meta,
+                    "displayName": block.display_name,
+                    "pos": list(block.pos),
+                    "dist": block.dist,
+                }
+            )
     data["blocks"]["wood"].sort(key=lambda entry: entry["dist"] if entry["dist"] is not None else 1e9)
     data["blocks"]["interactive"].sort(
+        key=lambda entry: entry["dist"] if entry["dist"] is not None else 1e9
+    )
+    data["blocks"]["surface"].sort(
         key=lambda entry: entry["dist"] if entry["dist"] is not None else 1e9
     )
     data["drops"] = [
@@ -943,21 +1402,61 @@ def build_status_data(state: StateSnapshot, radius: int) -> dict[str, Any]:
             "count": cursor.count,
             "displayName": cursor.display_name,
         }
+    held = state.inventory.held_item if state.inventory and state.inventory.held_item is not None else state.held_item
+    if held is not None:
+        data["heldItem"] = {
+            "item": held.item,
+            "meta": held.meta,
+            "count": held.count,
+            "displayName": held.display_name,
+            "slot": held.slot,
+            "toolClasses": list(held.tool_classes),
+            "durabilityPercent": held.durability_percent,
+        }
+    offhand = state.inventory.offhand_item if state.inventory else None
+    if offhand is not None:
+        data["offhandItem"] = {
+            "item": offhand.item,
+            "meta": offhand.meta,
+            "count": offhand.count,
+            "displayName": offhand.display_name,
+        }
+    if state.inventory and state.inventory.armor:
+        data["armor"] = [
+            None
+            if piece is None
+            else {"item": piece.item, "displayName": piece.display_name, "durabilityPercent": piece.durability_percent}
+            for piece in state.inventory.armor
+        ]
     for group in group_inventory(state.inventory):
         item: ItemInfo = group["item"]
-        data["inventory"].append(
-            {
-                "item": item.item,
-                "meta": item.meta,
-                "count": group["count"],
-                "displayName": item.display_name,
-                "slots": list(group["slots"]),
-                "hotbar": [slot for slot in group["slots"] if slot < 9],
-                "durabilityPercent": item.durability_percent,
-                "isFood": is_food_item(item),
-                "foodHeal": item.food_heal,
-            }
-        )
+        inv_entry: dict[str, Any] = {
+            "item": item.item,
+            "meta": item.meta,
+            "count": group["count"],
+            "displayName": item.display_name,
+            "slots": list(group["slots"]),
+            "hotbar": [slot for slot in group["slots"] if slot < 9],
+            "durabilityPercent": item.durability_percent,
+            "isFood": is_food_item(item),
+            "foodHeal": item.food_heal,
+        }
+        if item.tinkers_harvest_level is not None or item.tinkers_tool_level is not None or item.tinkers_broken:
+            inv_entry["tinkersHarvestLevel"] = item.tinkers_harvest_level
+            inv_entry["tinkersToolLevel"] = item.tinkers_tool_level
+            inv_entry["tinkersBroken"] = item.tinkers_broken
+        if is_food_container_item(item):
+            inv_entry["isFoodContainer"] = True
+            inv_entry["lunchbagContents"] = list(item.lunchbag_contents)
+        data["inventory"].append(inv_entry)
+    if state.gui_open and state.open_gui is not None:
+        data["openGui"] = {
+            "guiClass": state.open_gui.gui_class,
+            "stationKind": tinkers_gui_kind(state.open_gui)
+            or (state.open_gui.gui_meta or {}).get("stationKind"),
+            "isTinkersGui": is_tinkers_gui(state.open_gui),
+            "guiMeta": state.open_gui.gui_meta,
+        }
     return data
 
 
@@ -1023,6 +1522,21 @@ def render_status(data: Mapping[str, Any]) -> str:
     else:
         lines.append("Wood logs: none")
 
+    surface = data["blocks"].get("surface") or []
+    if surface:
+        rendered = ", ".join(
+            f"{entry['block']} @{_fmt_pos(entry['pos'])} d={_fmt(entry['dist'])}"
+            for entry in surface[:6]
+        )
+        lines.append(f"Surface resources ({len(surface)}): {rendered}")
+
+    triggers = data.get("triggers") or {}
+    if triggers.get("pending"):
+        latest = triggers.get("latest") or {}
+        lines.append(
+            f"Pending /ai triggers ({triggers['pending']}): {latest.get('text', '')!r}"
+        )
+
     drops = data.get("drops") or []
     if drops:
         rendered = ", ".join(
@@ -1043,6 +1557,21 @@ def render_status(data: Mapping[str, Any]) -> str:
     else:
         lines.append("Cursor: empty")
 
+    held_item = data.get("heldItem")
+    offhand_item = data.get("offhandItem")
+    if held_item is not None or offhand_item is not None:
+        held_text = (
+            f"{held_item['displayName']} [{held_item['item']}:{held_item['meta']}]"
+            if held_item
+            else "empty"
+        )
+        off_text = (
+            f" | Offhand: {offhand_item['displayName']}"
+            if offhand_item
+            else ""
+        )
+        lines.append(f"Held: {held_text}{off_text}")
+
     inventory = data.get("inventory") or []
     total = sum(entry["count"] for entry in inventory)
     lines.append(f"Inventory ({total} items, {len(inventory)} stacks):")
@@ -1058,6 +1587,21 @@ def render_status(data: Mapping[str, Any]) -> str:
         if entry["isFood"]:
             heal = f" +{entry['foodHeal']}" if entry.get("foodHeal") is not None else ""
             markers.append(f"[food{heal}]")
+        if entry.get("isFoodContainer"):
+            bag_items = [str(c.get("displayName") or c.get("item")) for c in (entry.get("lunchbagContents") or [])]
+            bag_desc = ", ".join(bag_items[:3]) if bag_items else "empty"
+            markers.append(f"[lunchbag: {bag_desc}]")
+        if entry.get("tinkersHarvestLevel") is not None or entry.get("tinkersBroken"):
+            hl = entry.get("tinkersHarvestLevel")
+            lv = entry.get("tinkersToolLevel")
+            tic_parts = []
+            if hl is not None:
+                tic_parts.append(f"HL={hl}")
+            if lv is not None:
+                tic_parts.append(f"Lv.{lv}")
+            if entry.get("tinkersBroken"):
+                tic_parts.append("BROKEN")
+            markers.append(f"[TiC {' '.join(tic_parts)}]")
         durability = entry.get("durabilityPercent")
         if durability is not None:
             markers.append(f"{'GT tool' if entry['item'] == GT_METATOOL_ID else 'durability'} {durability:.1f}%")
@@ -1085,11 +1629,16 @@ class Skills:
         sleep: Callable[[float], Awaitable[Any]] | None = None,
         drop_delay: float = 0.4,
         action_timeout: float | None = None,
+        food_cooldown_path: Path | None = None,
+        food_cooldown_seconds: float = 120.0,
     ) -> None:
         self.client = client
         self._sleep = sleep or asyncio.sleep  # type: ignore[name-defined]
         self.drop_delay = drop_delay
         self.action_timeout = action_timeout
+        self.food_cooldown_path = Path(food_cooldown_path) if food_cooldown_path is not None else None
+        self.food_cooldown_seconds = max(0.0, float(food_cooldown_seconds))
+        self._food_cooldowns: dict[str, float] = {}
 
     # -- low level -------------------------------------------------------
 
@@ -1097,13 +1646,25 @@ class Skills:
         self,
         *,
         radius: int | None = None,
+        y_radius: int | None = None,
         max_blocks: int | None = None,
         only_wood: bool = False,
+        block_filter: str | None = None,
+        ore_quota: int | None = None,
     ) -> StateSnapshot:
+        extra: dict[str, Any] = {}
+        if y_radius is not None:
+            extra["y_radius"] = int(y_radius)
         if only_wood:
+            extra["only_wood"] = True
+        if block_filter is not None:
+            extra["block_filter"] = block_filter
+        if ore_quota is not None:
+            extra["ore_quota"] = int(ore_quota)
+        if extra:
             try:
                 return await self.client.get_state(
-                    radius=radius, max_blocks=max_blocks, only_wood=True
+                    radius=radius, max_blocks=max_blocks, **extra
                 )
             except TypeError:
                 pass
@@ -1133,19 +1694,80 @@ class Skills:
         if state.player is None:
             raise SkillError("[ABORT: NOT_IN_WORLD] the client reported no player")
 
-    async def _guard(self, state: StateSnapshot, baseline_health: float | None = None) -> None:
+    async def _guard(
+        self,
+        state: StateSnapshot,
+        baseline_health: float | None = None,
+        *,
+        guard_ctx: dict[str, Any] | None = None,
+    ) -> str:
         self._require_world(state)
         player = state.player
         assert player is not None  # ``_require_world`` guarantees this
         if player.is_dead:
             await self._stop()
             raise EmergencyAbort("PLAYER_DEAD")
-        if player.hurt_time > 0:
+
+        effective_baseline = (
+            float(guard_ctx.get("last_health", baseline_health))
+            if (guard_ctx is not None and baseline_health is not None and int(guard_ctx.get("minor_scrapes", 0)) > 0)
+            else baseline_health
+        )
+        delta = (effective_baseline - player.health) if effective_baseline is not None else 0.0
+        if player.air is not None and player.air <= 30 and (
+            player.air <= 0 or player.hurt_time > 0 or delta > 0.05
+        ):
             await self._stop()
-            raise EmergencyAbort("PLAYER_HURT")
-        if baseline_health is not None and player.health < baseline_health - 0.05:
-            await self._stop()
-            raise EmergencyAbort("PLAYER_HURT")
+            raise EmergencyAbort("PLAYER_DROWNING")
+
+        damaged = delta > 0.05
+        hurt_tick = player.hurt_time > 0
+        if not damaged and not hurt_tick:
+            if guard_ctx is not None:
+                guard_ctx["last_health"] = player.health
+                guard_ctx["last_hurt_time"] = 0
+            return "ok"
+
+        if guard_ctx is not None and baseline_health is not None:
+            minor_count = int(guard_ctx.get("minor_scrapes", 0))
+            last_health = float(guard_ctx.get("last_health", baseline_health))
+            last_hurt_time = int(guard_ctx.get("last_hurt_time", 0))
+            # Decaying hurtTime tick right after a tolerated minor scrape with no extra HP drop.
+            if (
+                minor_count > 0
+                and not damaged
+                and hurt_tick
+                and player.health >= last_health - 0.05
+                and player.hurt_time <= last_hurt_time
+            ):
+                guard_ctx["last_hurt_time"] = player.hurt_time
+                return "minor_decay"
+
+            px = int(math.floor(player.pos[0]))
+            py = feet_y(player)
+            pz = int(math.floor(player.pos[2]))
+            in_lava = is_hazard_block(self._block_at(state, (px, py, pz))) or is_hazard_block(
+                self._block_at(state, (px, py - 1, pz))
+            )
+            hostile_near = any(h.dist is None or h.dist <= 12.0 for h in state.nearby_hostiles)
+            air_ok = player.air is None or player.air > 60
+            high_hp = player.health >= 14.0 and player.health > (player.max_health * 0.65)
+            # Minor non-lethal scrape tolerance: single <= 1.5 HP tick with no nearby hostiles or hazards.
+            if (
+                minor_count == 0
+                and 0.05 < delta <= 1.5
+                and not hostile_near
+                and not in_lava
+                and air_ok
+                and high_hp
+            ):
+                guard_ctx["minor_scrapes"] = minor_count + 1
+                guard_ctx["last_health"] = player.health
+                guard_ctx["last_hurt_time"] = player.hurt_time
+                return "minor_scrape"
+
+        await self._stop()
+        raise EmergencyAbort("PLAYER_HURT")
 
     @staticmethod
     def _require_active(state: StateSnapshot) -> None:
@@ -1221,6 +1843,152 @@ class Skills:
         await self._act(ActionName.SELECT_HOTBAR, {"slot": hotbar_slot})
         return hotbar_slot
 
+    async def _avoid_mining_with_food(self, state: StateSnapshot) -> int | None:
+        """If currently holding food or an inappropriate damageable tool, switch to a free hand / safe slot."""
+
+        player = state.player
+        if player is None:
+            return None
+        held = state.held_item
+        if held is None:
+            return None
+        if not is_food_item(held) and not held.is_damageable:
+            return None
+        occupied = {
+            item.slot
+            for item in (state.inventory.slots if state.inventory else [])
+            if item.slot is not None and item.slot < 9
+        }
+        for slot in range(9):
+            if slot not in occupied:
+                await self._act(ActionName.SELECT_HOTBAR, {"slot": slot})
+                return slot
+        for item in (state.inventory.slots if state.inventory else []):
+            if item.slot is not None and item.slot < 9 and not is_food_item(item) and not item.is_damageable:
+                await self._act(ActionName.SELECT_HOTBAR, {"slot": item.slot})
+                return item.slot
+        return None
+
+    async def _ensure_tool_for_block(
+        self,
+        state: StateSnapshot,
+        block: BlockInfo | None,
+        *,
+        allow_hand_fallback: bool = True,
+    ) -> tuple[int | None, str | None]:
+        """Auto-select the matching tool for *block*, never mining with food."""
+
+        needed = required_tool_for_block(block)
+        if needed is not None:
+            tool = choose_best_tool(state, needed)
+            if tool is not None:
+                if tool.durability_remaining is not None and tool.durability_remaining <= 3:
+                    pass  # low durability still usable once if nothing better exists; warning surfaced by caller
+                slot = await self._equip_item(tool, state)
+                return slot, needed
+        if allow_hand_fallback:
+            held = state.held_item
+            if held is not None and (is_food_item(held) or (needed is not None and held.is_damageable)):
+                slot = await self._avoid_mining_with_food(state)
+                return slot, None
+        return None, None
+
+    async def equip(self, query: str) -> dict[str, Any]:
+        """Equip the best tool class (``axe|pickaxe|shovel|sword|hand``) or inventory item."""
+
+        state = await self._state(radius=8, max_blocks=220)
+        self._require_world(state)
+        self._require_active(state)
+        await self._guard(state)
+
+        q = (query or "").strip().lower()
+        if q in ("hand", "empty", "none"):
+            slot = self._free_hotbar_slot(state)
+            await self._act(ActionName.SELECT_HOTBAR, {"slot": slot})
+            return {"ok": True, "equipped": "hand", "hotbar": slot}
+
+        if q in ("axe", "pickaxe", "shovel", "sword"):
+            tool = choose_best_tool(state, q)
+            if tool is None:
+                raise SkillError(f"[ABORT: TOOL_NOT_FOUND] no unbroken {q} found in inventory")
+            slot = await self._equip_item(tool, state)
+            return {
+                "ok": True,
+                "equipped": tool.display_name,
+                "item": tool.item,
+                "meta": tool.meta,
+                "toolKind": q,
+                "hotbar": slot,
+                "durabilityPercent": tool.durability_percent,
+            }
+
+        item = self._find_item(state, query)
+        if item is None:
+            raise SkillError(f"[ABORT: ITEM_NOT_FOUND] no inventory item matches {query!r}")
+        slot = await self._equip_item(item, state)
+        return {
+            "ok": True,
+            "equipped": item.display_name,
+            "item": item.item,
+            "meta": item.meta,
+            "hotbar": slot,
+        }
+
+    async def scan(
+        self,
+        block_filter: str,
+        *,
+        radius: int = 24,
+        max_blocks: int = 128,
+        as_json: bool = False,
+    ) -> str | dict[str, Any]:
+        """Scan for specific blocks using server-side ``blockFilter`` (bypasses ore flooding)."""
+
+        state = await self._state(
+            radius=max(1, min(32, int(radius))),
+            max_blocks=max(1, min(1024, int(max_blocks))),
+            block_filter=block_filter,
+        )
+        self._require_world(state)
+        blocks = sorted(
+            state.nearby_blocks,
+            key=lambda b: b.dist if b.dist is not None else 1e9,
+        )
+        payload = {
+            "ok": True,
+            "filter": block_filter,
+            "radius": radius,
+            "count": len(blocks),
+            "truncated": state.nearby_blocks_truncated,
+            "totalFound": state.nearby_blocks_total_found,
+            "blocks": [
+                {
+                    "block": b.block,
+                    "meta": b.meta,
+                    "displayName": b.display_name,
+                    "pos": list(b.pos),
+                    "dist": b.dist,
+                    "harvestTool": b.harvest_tool,
+                    "harvestLevel": b.harvest_level,
+                }
+                for b in blocks
+            ],
+        }
+        if as_json:
+            return payload
+        lines = [
+            f"Scan filter={block_filter!r} radius={radius} found={len(blocks)}"
+            + (f" (total={state.nearby_blocks_total_found})" if state.nearby_blocks_total_found is not None else "")
+        ]
+        for b in blocks[:24]:
+            tool_txt = f" tool={b.harvest_tool}" if b.harvest_tool else ""
+            lines.append(
+                f"  - {b.display_name} [{b.block}:{b.meta}] @{_fmt_pos(b.pos)} d={_fmt(b.dist)}{tool_txt}"
+            )
+        if not blocks:
+            lines.append("  (none found)")
+        return "\n".join(lines)
+
     @staticmethod
     def _error_text(response: BridgeResponse) -> str:
         if response.error is not None:
@@ -1273,13 +2041,15 @@ class Skills:
         max_dimension: int = 1280,
         as_json: bool = False,
     ) -> str | dict[str, Any]:
-        """Capture the OpenGL framebuffer to a PNG file (works while PAUSED & unfocused)."""
+        """Capture a fresh OpenGL framebuffer frame to a unique PNG file (works while PAUSED & unfocused)."""
 
-        target = (
-            Path(output_path).expanduser().resolve()
-            if output_path is not None
-            else DEFAULT_SCREENSHOT_PATH.resolve()
-        )
+        explicit_target = output_path is not None
+        if explicit_target:
+            target = Path(output_path).expanduser().resolve()  # type: ignore[arg-type]
+        else:
+            stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+            target = (DEFAULT_SCREENSHOT_DIR / f"view_{stamp}_{int(time.monotonic_ns() % 10000):04d}.png").resolve()
+
         target.parent.mkdir(parents=True, exist_ok=True)
         response = await self._act(
             ActionName.SCREENSHOT,
@@ -1290,14 +2060,41 @@ class Skills:
             raise SkillError(f"[ABORT: SCREENSHOT] {self._error_text(response)}")
         data = dict(response.data or {})
         data.setdefault("path", str(target))
+
+        if not explicit_target:
+            latest = DEFAULT_SCREENSHOT_PATH.resolve()
+            latest.parent.mkdir(parents=True, exist_ok=True)
+            data["latestPath"] = str(latest)
+            if target.is_file():
+                tmp_latest = latest.with_suffix(".tmp")
+                shutil.copyfile(target, tmp_latest)
+                tmp_latest.replace(latest)
+            if DEFAULT_SCREENSHOT_DIR.is_dir():
+                shots = sorted(
+                    DEFAULT_SCREENSHOT_DIR.glob("view_*.png"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                for stale in shots[20:]:
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
+
         result: dict[str, Any] = {"ok": True, **data}
         if as_json:
             return result
         gui_desc = result.get("guiClass") or ("open" if result.get("guiOpen") else "none")
+        warn = (
+            " [NOTE: pixel hash identical to previous frame]"
+            if result.get("identicalToPrevious")
+            else ""
+        )
+        seq = f" seq={result['frameSeq']}" if "frameSeq" in result else ""
         return (
             f"Screenshot saved: {result['path']}"
             f" ({result.get('width', '?')}x{result.get('height', '?')},"
-            f" {result.get('bytes', '?')} bytes, inWorld={result.get('inWorld')}, gui={gui_desc})"
+            f" {result.get('bytes', '?')} bytes,{seq} inWorld={result.get('inWorld')}, gui={gui_desc}){warn}"
         )
 
     # -- navigation ------------------------------------------------------
@@ -1306,7 +2103,7 @@ class Skills:
         return state.find_block([int(pos[0]), int(pos[1]), int(pos[2])])
 
     def _cell_safe(self, state: StateSnapshot, x: int, y: int, z: int) -> bool:
-        """``False`` when the cell is lava/fire or has no floor within 3 blocks."""
+        """``False`` when the cell is lava/fire or has a verified cliff drop within 3 blocks."""
 
         for depth in range(0, 4):
             block = self._block_at(state, (x, y - depth, z))
@@ -1319,20 +2116,26 @@ class Skills:
             if block.pos[0] == x and block.pos[2] == z and y - 3 <= block.pos[1] <= y + 2
         ]
         if column:
-            return any(
-                block.solid is not False and y - 3 <= block.pos[1] <= y - 1
+            if any(
+                not is_passable_block(block) and y - 3 <= block.pos[1] <= y - 1
                 for block in column
-            )
-        # No data in the exact column: if the scan covers the surrounding area
-        # but not this column, treat it as a hole/cliff.
-        area = [
-            block
+            ):
+                return True
+            if self._is_water_cell(state, x, y, z):
+                return True
+            return False
+        # Do not hallucinate cliffs when nearbyBlocks was truncated by ores/terrain.
+        if state.nearby_blocks_truncated:
+            return True
+        neighbor_cols = {
+            (block.pos[0], block.pos[2])
             for block in state.nearby_blocks
-            if abs(block.pos[0] - x) <= 1
+            if (block.pos[0], block.pos[2]) != (x, z)
+            and abs(block.pos[0] - x) <= 1
             and abs(block.pos[2] - z) <= 1
             and y - 3 <= block.pos[1] <= y + 2
-        ]
-        return not area
+        }
+        return len(neighbor_cols) < 3
 
     def _is_water_cell(self, state: StateSnapshot, x: int, feet: int, z: int) -> bool:
         for check_y in (feet, feet - 1):
@@ -1341,21 +2144,158 @@ class Skills:
                 return True
         return False
 
+    def _is_water_pos(self, state: StateSnapshot, x: int, y: int, z: int) -> bool:
+        """``True`` when ``(x, y, z)`` is inside or immediately floating on water."""
+
+        for check_y in (y - 1, y, y + 1):
+            block = self._block_at(state, (x, check_y, z))
+            if block is not None and "water" in block.block.lower():
+                return True
+        return False
+
+    def _is_water_edge_pos(self, state: StateSnapshot, x: int, y: int, z: int) -> bool:
+        """``True`` when ``(x, y, z)`` is in water OR directly adjacent to water at shore level."""
+
+        if self._is_water_pos(state, x, y, z):
+            return True
+        for ox, oz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            for check_y in (y - 1, y):
+                block = self._block_at(state, (x + ox, check_y, z + oz))
+                if block is not None and "water" in block.block.lower():
+                    return True
+        return False
+
+    def _is_deep_water_cell(self, state: StateSnapshot, x: int, feet: int, z: int) -> bool:
+        b0 = self._block_at(state, (x, feet, z))
+        b1 = self._block_at(state, (x, feet - 1, z))
+        return (
+            b0 is not None
+            and "water" in b0.block.lower()
+            and b1 is not None
+            and "water" in b1.block.lower()
+        )
+
+    def _player_in_water(self, state: StateSnapshot, player: PlayerInfo) -> bool:
+        if player.in_water:
+            return True
+        return self._is_water_cell(
+            state,
+            int(math.floor(player.pos[0])),
+            feet_y(player),
+            int(math.floor(player.pos[2])),
+        )
+
+    def _effective_swim_feet(self, state: StateSnapshot, player: PlayerInfo) -> int:
+        """When submerged in water, return the water surface Y so 1-block shore banks stay climbable."""
+
+        feet = feet_y(player)
+        if not self._player_in_water(state, player):
+            return feet
+        px, pz = int(math.floor(player.pos[0])), int(math.floor(player.pos[2]))
+        surface = feet
+        for _ in range(3):
+            above = self._block_at(state, (px, surface + 1, pz))
+            if above is not None and "water" in above.block.lower():
+                surface += 1
+            else:
+                break
+        return surface
+
+    def _nearest_dry_shore_cell(
+        self,
+        state: StateSnapshot,
+        player: PlayerInfo,
+        max_radius: int = 4,
+    ) -> tuple[int, int] | None:
+        """Find the nearest climbable dry land cell around a swimming player."""
+
+        px, pz = int(math.floor(player.pos[0])), int(math.floor(player.pos[2]))
+        eff_feet = self._effective_swim_feet(state, player)
+        best: tuple[float, tuple[int, int]] | None = None
+        for r in range(1, max_radius + 1):
+            for ox in range(-r, r + 1):
+                for oz in range(-r, r + 1):
+                    if max(abs(ox), abs(oz)) != r:
+                        continue
+                    nx, nz = px + ox, pz + oz
+                    if self._is_water_cell(state, nx, eff_feet, nz):
+                        continue
+                    kind = self._cell_step_kind(state, nx, eff_feet, nz)
+                    if kind is None:
+                        continue
+                    dist = math.hypot((nx + 0.5) - player.pos[0], (nz + 0.5) - player.pos[2])
+                    if best is None or dist < best[0]:
+                        best = (dist, (nx, nz))
+            if best is not None:
+                return best[1]
+        return None
+
     def _cell_step_kind(self, state: StateSnapshot, x: int, feet: int, z: int) -> str | None:
-        """Return ``'walk'``, ``'jump'`` or ``None`` (impassable/unsafe) for cell ``(x, z)``."""
+        """Return ``'walk'``, ``'jump'`` or ``None`` (impassable/unsafe) for cell ``(x, feet, z)``."""
 
         if not self._cell_safe(state, x, feet, z):
             return None
         ahead = self._block_at(state, (x, feet, z))
         above = self._block_at(state, (x, feet + 1, z))
         above2 = self._block_at(state, (x, feet + 2, z))
-        solid_ahead = ahead is not None and ahead.solid is not False
-        clear_above = (above is None or above.solid is False) and (
-            above2 is None or above2.solid is False
-        )
-        if solid_ahead and not clear_above:
+        blocking_ahead = is_blocking_block(ahead)
+        blocking_above = is_blocking_block(above)
+        clear_above = (not blocking_above) and (not is_blocking_block(above2))
+        if blocking_ahead:
+            return "jump" if clear_above else None
+        if blocking_above:
             return None
-        return "jump" if solid_ahead else "walk"
+        return "walk"
+
+    def _transition_3d(
+        self,
+        state: StateSnapshot,
+        cx: int,
+        cy: int,
+        cz: int,
+        nx: int,
+        nz: int,
+    ) -> list[tuple[int, str]]:
+        """Yield valid ``(ny, 'walk'|'jump')`` transitions with ±1 Y stepping."""
+
+        transitions: list[tuple[int, str]] = []
+        ahead = self._block_at(state, (nx, cy, nz))
+        above = self._block_at(state, (nx, cy + 1, nz))
+        above2 = self._block_at(state, (nx, cy + 2, nz))
+        cur_headroom = self._block_at(state, (cx, cy + 2, cz))
+        blocking_ahead = is_blocking_block(ahead)
+        blocking_above = is_blocking_block(above)
+
+        # 1) Level move (ny = cy): walk onto solid floor (or water) if neither feet nor head is blocked.
+        if not blocking_ahead and not blocking_above and self._cell_safe(state, nx, cy, nz):
+            floor_here = self._block_at(state, (nx, cy - 1, nz))
+            below_here = self._block_at(state, (nx, cy - 2, nz))
+            if (
+                is_blocking_block(floor_here)
+                or self._is_water_cell(state, nx, cy, nz)
+                or (floor_here is None and below_here is None)
+            ):
+                transitions.append((cy, "walk"))
+
+        # 2) Step up +1 (ny = cy + 1): solid ledge at cy, clear headroom at cy+1 and cy+2.
+        if (
+            blocking_ahead
+            and not blocking_above
+            and not is_blocking_block(above2)
+            and not is_blocking_block(cur_headroom)
+            and self._cell_safe(state, nx, cy + 1, nz)
+        ):
+            transitions.append((cy + 1, "jump"))
+
+        # 3) Step down -1 (ny = cy - 1): open air at cy-1 and support at cy-2 (or water).
+        if not blocking_ahead and not blocking_above:
+            below1 = self._block_at(state, (nx, cy - 1, nz))
+            if not is_blocking_block(below1) and self._cell_safe(state, nx, cy - 1, nz):
+                floor_down = self._block_at(state, (nx, cy - 2, nz))
+                if is_blocking_block(floor_down) or self._is_water_cell(state, nx, cy - 1, nz):
+                    transitions.append((cy - 1, "walk"))
+
+        return transitions
 
     def _plan_astar_step(
         self,
@@ -1363,18 +2303,22 @@ class Skills:
         player: PlayerInfo,
         target: Sequence[float],
     ) -> tuple[str, float] | None:
-        """Bounded local 2D A* detour around walls, cliffs and water."""
+        """Bounded local 3D ``(x, y, z)`` A* detour around walls, ±1 steps, dense bases and water."""
 
         import heapq
 
         px, pz = player.pos[0], player.pos[2]
-        feet = feet_y(player)
-        sx, sz = int(math.floor(px)), int(math.floor(pz))
-        tx, tz = int(math.floor(float(target[0]))), int(math.floor(float(target[2])))
-        if (sx, sz) == (tx, tz):
+        start_in_water = self._player_in_water(state, player)
+        start_y = self._effective_swim_feet(state, player)
+        sx, sy, sz = int(math.floor(px)), start_y, int(math.floor(pz))
+        tx = int(math.floor(float(target[0])))
+        ty = int(math.floor(float(target[1])))
+        tz = int(math.floor(float(target[2])))
+        if (sx, sz) == (tx, tz) and abs(sy - ty) <= 1:
             return None
 
         bound = 8
+        y_bound = 4
         directions = (
             (1, 0),
             (-1, 0),
@@ -1385,26 +2329,35 @@ class Skills:
             (-1, 1),
             (-1, -1),
         )
-        g_score: dict[tuple[int, int], float] = {(sx, sz): 0.0}
-        came_from: dict[tuple[int, int], tuple[int, int]] = {}
-        step_kinds: dict[tuple[int, int], str] = {}
+        start_node = (sx, sy, sz)
+        g_score: dict[tuple[int, int, int], float] = {start_node: 0.0}
+        came_from: dict[tuple[int, int, int], tuple[int, int, int]] = {}
+        step_kinds: dict[tuple[int, int, int], str] = {}
         counter = 0
-        open_heap: list[tuple[float, int, tuple[int, int]]] = [
-            (math.hypot(tx - sx, tz - sz), counter, (sx, sz))
+        open_heap: list[tuple[float, int, tuple[int, int, int]]] = [
+            (math.sqrt((tx - sx) ** 2 + (ty - sy) ** 2 + (tz - sz) ** 2), counter, start_node)
         ]
-        best_cell: tuple[int, int] | None = None
-        start_goal_dist = math.hypot(float(target[0]) - px, float(target[2]) - pz)
+        best_cell: tuple[int, int, int] | None = None
+        start_goal_dist = math.sqrt(
+            (float(target[0]) - px) ** 2
+            + (float(target[1]) - (sy + 0.5)) ** 2
+            + (float(target[2]) - pz) ** 2
+        )
         best_goal_dist = start_goal_dist
 
         while open_heap:
             _f, _ord, current = heapq.heappop(open_heap)
-            cx, cz = current
-            if current == (tx, tz):
+            cx, cy, cz = current
+            if (cx, cz) == (tx, tz) and abs(cy - ty) <= 1:
                 best_cell = current
                 break
-            if current != (sx, sz):
-                dist_to_goal = math.hypot(float(target[0]) - (cx + 0.5), float(target[2]) - (cz + 0.5))
-                if dist_to_goal + 0.55 < best_goal_dist:
+            if current != start_node:
+                dist_to_goal = math.sqrt(
+                    (float(target[0]) - (cx + 0.5)) ** 2
+                    + (float(target[1]) - (cy + 0.5)) ** 2
+                    + (float(target[2]) - (cz + 0.5)) ** 2
+                )
+                if dist_to_goal + 0.45 < best_goal_dist:
                     best_goal_dist = dist_to_goal
                     best_cell = current
 
@@ -1413,35 +2366,49 @@ class Skills:
                 nx, nz = cx + ox, cz + oz
                 if abs(nx - sx) > bound or abs(nz - sz) > bound:
                     continue
-                kind = self._cell_step_kind(state, nx, feet, nz)
-                if kind is None:
-                    continue
-                if ox != 0 and oz != 0:
-                    # Avoid corner-clipping into diagonal walls/hazards.
-                    if (
-                        self._cell_step_kind(state, cx + ox, feet, cz) is None
-                        and self._cell_step_kind(state, cx, feet, cz + oz) is None
-                    ):
+                for ny, kind in self._transition_3d(state, cx, cy, cz, nx, nz):
+                    if abs(ny - sy) > y_bound:
                         continue
-                move_cost = 1.4142 if (ox != 0 and oz != 0) else 1.0
-                if kind == "jump":
-                    move_cost += 2.2
-                if self._is_water_cell(state, nx, feet, nz):
-                    move_cost += 12.0
-                tentative = base_cost + move_cost
-                if tentative + 1e-6 < g_score.get((nx, nz), float("inf")):
-                    g_score[(nx, nz)] = tentative
-                    came_from[(nx, nz)] = current
-                    step_kinds[(nx, nz)] = kind
-                    counter += 1
-                    heuristic = math.hypot(tx - nx, tz - nz)
-                    heapq.heappush(open_heap, (tentative + heuristic, counter, (nx, nz)))
+                    if ox != 0 and oz != 0:
+                        # Strict corner clearance for chest/barrel/workbench clusters & diagonal walls.
+                        check_y = max(cy, ny)
+                        c1_blocked = is_blocking_block(
+                            self._block_at(state, (cx + ox, check_y, cz))
+                        ) or is_blocking_block(self._block_at(state, (cx + ox, check_y + 1, cz)))
+                        c2_blocked = is_blocking_block(
+                            self._block_at(state, (cx, check_y, cz + oz))
+                        ) or is_blocking_block(self._block_at(state, (cx, check_y + 1, cz + oz)))
+                        if (c1_blocked and c2_blocked) or not self._cell_safe(
+                            state, cx + ox, check_y, cz
+                        ) and not self._cell_safe(state, cx, check_y, cz + oz):
+                            continue
+                    move_cost = 1.4142 if (ox != 0 and oz != 0) else 1.0
+                    if ny != cy:
+                        move_cost += 0.35
+                    cell_water = self._is_water_cell(state, nx, ny, nz)
+                    if kind == "jump":
+                        # Climbing out of water onto a dry bank should be cheap, not penalized.
+                        move_cost += 0.5 if (start_in_water and not cell_water) else 1.8
+                    if cell_water:
+                        if self._is_deep_water_cell(state, nx, ny, nz):
+                            move_cost += 40.0 if not start_in_water else 16.0
+                        else:
+                            move_cost += 24.0 if not start_in_water else 10.0
+                    nxt = (nx, ny, nz)
+                    tentative = base_cost + move_cost
+                    if tentative + 1e-6 < g_score.get(nxt, float("inf")):
+                        g_score[nxt] = tentative
+                        came_from[nxt] = current
+                        step_kinds[nxt] = kind
+                        counter += 1
+                        heuristic = math.sqrt((tx - nx) ** 2 + (ty - ny) ** 2 + (tz - nz) ** 2)
+                        heapq.heappush(open_heap, (tentative + heuristic, counter, nxt))
 
         if best_cell is None or best_cell not in came_from:
             return None
-        path: list[tuple[int, int]] = []
-        cursor: tuple[int, int] | None = best_cell
-        while cursor is not None and cursor != (sx, sz):
+        path: list[tuple[int, int, int]] = []
+        cursor: tuple[int, int, int] | None = best_cell
+        while cursor is not None and cursor != start_node:
             path.append(cursor)
             cursor = came_from.get(cursor)
         path.reverse()
@@ -1449,9 +2416,42 @@ class Skills:
             return None
         first_cell = path[0]
         kind = "jump" if step_kinds.get(first_cell) == "jump" else "step"
-        steer_cell = path[1] if len(path) >= 2 and kind == "step" and step_kinds.get(path[1]) == "walk" else first_cell
-        yaw = yaw_for_vector((steer_cell[0] + 0.5) - px, (steer_cell[1] + 0.5) - pz)
+        steer_cell = (
+            path[1]
+            if len(path) >= 2 and kind == "step" and step_kinds.get(path[1]) == "walk"
+            else first_cell
+        )
+        yaw = yaw_for_vector((steer_cell[0] + 0.5) - px, (steer_cell[2] + 0.5) - pz)
         return (kind, yaw)
+
+    def _find_local_escape_yaw(
+        self,
+        state: StateSnapshot,
+        player: PlayerInfo,
+        target: Sequence[float],
+        attempt: int,
+    ) -> float | None:
+        """Scan 8 compass cells in local snapshot for a non-blocking, safe escape heading."""
+
+        px, pz = player.pos[0], player.pos[2]
+        feet = self._effective_swim_feet(state, player)
+        cx, cz = int(math.floor(px)), int(math.floor(pz))
+        goal_yaw, _ = yaw_pitch_towards(player.pos, target)
+        scored: list[tuple[float, float]] = []
+        for ox, oz in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+            nx, nz = cx + ox, cz + oz
+            kind = self._cell_step_kind(state, nx, feet, nz)
+            if kind is None:
+                continue
+            cand_yaw = yaw_for_vector((nx + 0.5) - px, (nz + 0.5) - pz)
+            ang_diff = abs(((cand_yaw - goal_yaw + 180.0) % 360.0) - 180.0)
+            # Prefer non-backtracking side routes when stuck instead of re-walking straight into wall.
+            penalty = 120.0 if ang_diff < 25.0 else (20.0 if kind == "jump" else 0.0)
+            scored.append((penalty + ang_diff, cand_yaw))
+        if not scored:
+            return None
+        scored.sort(key=lambda pair: pair[0])
+        return scored[min(max(0, attempt - 1), len(scored) - 1)][1]
 
     def _plan_step(
         self,
@@ -1464,7 +2464,7 @@ class Skills:
         """Choose ``("step"|"jump", yaw_override)`` or ``None`` when unsafe."""
 
         px, _, pz = player.pos[0], player.pos[1], player.pos[2]
-        feet = feet_y(player)
+        feet = self._effective_swim_feet(state, player)
         dx = float(target[0]) - px
         dz = float(target[2]) - pz
         horizontal = math.hypot(dx, dz)
@@ -1489,11 +2489,10 @@ class Skills:
         ahead = self._block_at(state, (next_x, feet, next_z))
         above = self._block_at(state, (next_x, feet + 1, next_z))
         above2 = self._block_at(state, (next_x, feet + 2, next_z))
-        solid_ahead = ahead is not None and ahead.solid is not False
-        clear_above = (above is None or above.solid is False) and (
-            above2 is None or above2.solid is False
-        )
-        if solid_ahead and not clear_above:
+        blocking_ahead = is_blocking_block(ahead)
+        blocking_above = is_blocking_block(above)
+        clear_above = (not blocking_above) and (not is_blocking_block(above2))
+        if (blocking_ahead and not clear_above) or (not blocking_ahead and blocking_above):
             astar = self._plan_astar_step(state, player, target)
             if astar is not None:
                 return astar
@@ -1501,9 +2500,18 @@ class Skills:
                 angle = math.atan2(uz, ux) + math.radians(delta)
                 cand_x = int(math.floor(px + math.cos(angle)))
                 cand_z = int(math.floor(pz + math.sin(angle)))
-                if self._cell_safe(state, cand_x, feet, cand_z):
+                if self._cell_safe(state, cand_x, feet, cand_z) and self._cell_step_kind(
+                    state, cand_x, feet, cand_z
+                ) is not None:
                     return ("step", yaw_for_vector(math.cos(angle), math.sin(angle)))
             return None
+
+        # Use 3D A* when target differs significantly in Y and hills/ledges intervene.
+        ty = int(math.floor(float(target[1])))
+        if abs(ty - feet) >= 2 and not self._is_water_cell(state, next_x, feet, next_z):
+            astar = self._plan_astar_step(state, player, target)
+            if astar is not None:
+                return astar
 
         # Detour around ponds/lakes when dry land is available nearby.
         if self._is_water_cell(state, next_x, feet, next_z) and not self._is_water_cell(
@@ -1516,11 +2524,106 @@ class Skills:
             if astar is not None:
                 return astar
 
-        if solid_ahead and clear_above:
+        if blocking_ahead and clear_above:
             return ("jump", None)
         if force_jump:
             return ("jump", None)
         return ("step", None)
+
+    @staticmethod
+    def _stuck_diagnostic(state: StateSnapshot, player: PlayerInfo) -> str:
+        px = int(math.floor(player.pos[0]))
+        py = feet_y(player)
+        pz = int(math.floor(player.pos[2]))
+        nearby = [
+            f"{b.block.split(':', 1)[-1]}@{_fmt_pos(b.pos)}"
+            for b in state.nearby_blocks
+            if abs(b.pos[0] - px) <= 1 and abs(b.pos[2] - pz) <= 1 and py <= b.pos[1] <= py + 1
+        ]
+        return ", ".join(nearby[:6]) if nearby else "no adjacent obstacles reported"
+
+    def _blocking_foliage_ahead(
+        self, state: StateSnapshot, player: PlayerInfo, target: Sequence[float]
+    ) -> BlockInfo | None:
+        feet = feet_y(player)
+        dx = float(target[0]) - player.pos[0]
+        dz = float(target[2]) - player.pos[2]
+        horiz = math.hypot(dx, dz) or 1.0
+        ux, uz = dx / horiz, dz / horiz
+        candidates: list[BlockInfo] = []
+        for b in state.nearby_blocks:
+            if not is_foliage_block(b):
+                continue
+            if not (feet <= b.pos[1] <= feet + 1):
+                continue
+            bx = b.pos[0] + 0.5 - player.pos[0]
+            bz = b.pos[2] + 0.5 - player.pos[2]
+            dist_h = math.hypot(bx, bz)
+            if dist_h <= 2.4 and (bx * ux + bz * uz) >= -0.2:
+                candidates.append(b)
+        if not candidates:
+            return None
+        candidates.sort(key=lambda b: b.dist if b.dist is not None else 999.0)
+        return candidates[0]
+
+    def _is_narrow_corridor(
+        self,
+        state: StateSnapshot,
+        player: PlayerInfo,
+        target: Sequence[float],
+    ) -> bool:
+        """``True`` when perpendicular sides are flanked by solid rock/walls (mine tunnels/stairs)."""
+
+        dx = float(target[0]) - player.pos[0]
+        dz = float(target[2]) - player.pos[2]
+        horiz = math.hypot(dx, dz)
+        if horiz < 1e-6:
+            return False
+        # Dominant corridor axis unit step & perpendicular offsets
+        if abs(dx) >= abs(dz):
+            perp_offsets = ((0, 1), (0, -1))
+        else:
+            perp_offsets = ((1, 0), (-1, 0))
+        px = int(math.floor(player.pos[0]))
+        py = feet_y(player)
+        pz = int(math.floor(player.pos[2]))
+        flanks_blocked = 0
+        for ox, oz in perp_offsets:
+            if any(
+                is_blocking_block(self._block_at(state, (px + ox, py + dy, pz + oz)))
+                for dy in (0, 1)
+            ):
+                flanks_blocked += 1
+        return flanks_blocked >= 2
+
+    def _corridor_axis_escape(
+        self,
+        state: StateSnapshot,
+        player: PlayerInfo,
+        target: Sequence[float],
+    ) -> tuple[str, float] | None:
+        """Prefer corridor-axis ±1 Y step-up / forward instead of bumping perpendicular walls."""
+
+        dx = float(target[0]) - player.pos[0]
+        dz = float(target[2]) - player.pos[2]
+        if math.hypot(dx, dz) < 1e-6:
+            return None
+        ax = (1 if dx > 0 else -1) if abs(dx) >= abs(dz) else 0
+        az = 0 if abs(dx) >= abs(dz) else (1 if dz > 0 else -1)
+        px = int(math.floor(player.pos[0]))
+        py = feet_y(player)
+        pz = int(math.floor(player.pos[2]))
+        nx, nz = px + ax, pz + az
+        for ny, kind in self._transition_3d(state, px, py, pz, nx, nz):
+            if ny >= py:
+                yaw = yaw_for_vector((nx + 0.5) - player.pos[0], (nz + 0.5) - player.pos[2])
+                return ("jump" if kind == "jump" else "step", yaw)
+        # Try perpendicular staircase if corridor bends 90 degrees
+        for ox, oz in ((az, ax), (-az, -ax)):
+            for ny, kind in self._transition_3d(state, px, py, pz, px + ox, pz + oz):
+                yaw = yaw_for_vector((px + ox + 0.5) - player.pos[0], (pz + oz + 0.5) - player.pos[2])
+                return ("jump" if kind == "jump" else "step", yaw)
+        return None
 
     async def goto(
         self,
@@ -1532,21 +2635,23 @@ class Skills:
         timeout: float = 35.0,
         auto_resume: bool = False,
         max_iterations: int = 200,
+        sprint: bool | None = None,
     ) -> dict[str, Any]:
         """Closed-loop navigation to ``(x + 0.5, y + 0.5, z + 0.5)``."""
 
-        state = await self._state(radius=8, max_blocks=220)
+        state = await self._state(radius=5, y_radius=3, max_blocks=1024, ore_quota=24)
         self._require_world(state)
         if state.paused:
             if not auto_resume:
                 raise BridgePaused(state.pause_reason.value)
             await self.client.set_paused(False)
-            state = await self._state(radius=8, max_blocks=220)
+            state = await self._state(radius=5, y_radius=3, max_blocks=1024, ore_quota=24)
             self._require_world(state)
 
         player = state.player
         assert player is not None
         baseline = player.health
+        guard_ctx: dict[str, Any] = {"minor_scrapes": 0, "last_health": baseline}
         target = (float(x) + 0.5, float(y) + 0.5, float(z) + 0.5)
         deadline = time.monotonic() + max(0.05, float(timeout))
         history: list[float] = []
@@ -1558,48 +2663,78 @@ class Skills:
 
         while time.monotonic() < deadline and iterations < max_iterations:
             iterations += 1
-            await self._guard(state, baseline)
+            await self._guard(state, baseline, guard_ctx=guard_ctx)
             player = state.player
             assert player is not None
             current_dist = distance3(player.pos, target)
             horizontal = horizontal_distance(player.pos, target)
             vertical = abs(player.pos[1] - target[1])
-            # 1.7.10 reports the *eye* position: a ground item two blocks below
-            # the eyes can never satisfy a pure 3D ``1.2`` range, so a close
-            # horizontal approach with a bounded height offset also counts for
-            # short (item pickup) ranges.
             if current_dist <= range_ or (
                 range_ <= 2.0 and horizontal <= range_ and vertical <= 1.8
             ):
-                return {
+                result_payload: dict[str, Any] = {
                     "ok": True,
                     "iterations": iterations,
                     "distance": round(current_dist, 3),
                     "target": list(target),
                     "pos": [round(value, 3) for value in player.pos],
                 }
+                if guard_ctx["minor_scrapes"] > 0:
+                    result_payload["minor_scrapes"] = guard_ctx["minor_scrapes"]
+                return result_payload
 
+            in_water = self._player_in_water(state, player)
+            low_air = player.air is not None and player.air < 120
             horizontal = horizontal_distance(player.pos, target)
-            if horizontal < 1e-4:
+            if low_air and in_water:
+                await self._act(ActionName.MOVE_STEP, {"direction": "jump", "ticks": 12})
+            elif horizontal < 1e-4:
                 await self._act(ActionName.MOVE_STEP, {"direction": "jump", "ticks": 6})
             else:
                 yaw, pitch = yaw_pitch_towards(player.pos, target)
                 await self._act(ActionName.LOOK_AT, {"yaw": round(yaw, 2), "pitch": round(pitch, 2)})
                 step = self._plan_step(state, player, target, force_jump=want_jump)
                 if step is None:
+                    # Confirm hazards against a compact high-fidelity local terrain snapshot before aborting.
+                    local_state = await self._state(radius=4, y_radius=3, max_blocks=768, ore_quota=24)
+                    await self._guard(local_state, baseline, guard_ctx=guard_ctx)
+                    if local_state.player is not None:
+                        step = self._plan_step(local_state, local_state.player, target, force_jump=want_jump)
+                if step is None:
                     await self._stop()
                     raise HazardAbort("HAZARD_DROP_OR_LAVA")
                 kind, yaw_override = step
                 if yaw_override is not None:
                     await self._act(ActionName.LOOK_AT, {"yaw": round(yaw_override, 2), "pitch": 0.0})
+                in_water = self._player_in_water(state, player)
                 if kind == "jump":
-                    await self._act(ActionName.MOVE_STEP, {"direction": "jump", "ticks": 4})
-                    await self._act(ActionName.MOVE_STEP, {"direction": "forward", "ticks": 8})
+                    if in_water:
+                        # Upgraded bridge supports simultaneous forward+jump & auto-swim.
+                        await self._act(
+                            ActionName.MOVE_STEP,
+                            {"direction": "forward", "jump": True, "ticks": 10},
+                        )
+                    else:
+                        await self._act(ActionName.MOVE_STEP, {"direction": "jump", "ticks": 4})
+                        await self._act(
+                            ActionName.MOVE_STEP,
+                            {"direction": "forward", "jump": True, "ticks": 8},
+                        )
                 else:
-                    await self._act(ActionName.MOVE_STEP, {"direction": "forward", "ticks": 8})
+                    should_sprint = (
+                        bool(sprint)
+                        if sprint is not None
+                        else (horizontal > 6.0 and player.food > 8 and not in_water and yaw_override is None)
+                    )
+                    move_params: dict[str, Any] = {"direction": "forward", "ticks": 8}
+                    if in_water:
+                        move_params["jump"] = True
+                    elif should_sprint:
+                        move_params["sprint"] = True
+                    await self._act(ActionName.MOVE_STEP, move_params)
 
-            new_state = await self._state(radius=8, max_blocks=220)
-            await self._guard(new_state, baseline)
+            new_state = await self._state(radius=5, y_radius=3, max_blocks=1024, ore_quota=24)
+            await self._guard(new_state, baseline, guard_ctx=guard_ctx)
             new_player = new_state.player
             assert new_player is not None
             new_dist = distance3(new_player.pos, target)
@@ -1614,44 +2749,181 @@ class Skills:
                 blocked = 0
                 sidesteps = 0
 
+            in_water_now = self._player_in_water(new_state, new_player)
             if blocked >= 2:
+                local_state = await self._state(radius=4, y_radius=3, max_blocks=768, ore_quota=24)
+                await self._guard(local_state, baseline, guard_ctx=guard_ctx)
+                local_player = local_state.player or new_player
+                in_water_now = self._player_in_water(local_state, local_player)
+
+                if in_water_now and sidesteps < 3:
+                    shore = self._nearest_dry_shore_cell(local_state, local_player)
+                    if shore is not None:
+                        sidesteps += 1
+                        shore_yaw = yaw_for_vector(
+                            (shore[0] + 0.5) - local_player.pos[0],
+                            (shore[1] + 0.5) - local_player.pos[2],
+                        )
+                        await self._act(
+                            ActionName.LOOK_AT, {"yaw": round(shore_yaw, 2), "pitch": 0.0}
+                        )
+                        await self._act(
+                            ActionName.MOVE_STEP,
+                            {"direction": "forward", "jump": True, "ticks": 12},
+                        )
+                        state = await self._state(radius=5, y_radius=3, max_blocks=1024, ore_quota=24)
+                        await self._guard(state, baseline, guard_ctx=guard_ctx)
+                        assert state.player is not None
+                        last_dist = distance3(state.player.pos, target)
+                        blocked = 0
+                        continue
+
+                foliage = self._blocking_foliage_ahead(local_state, local_player, target)
+                if foliage is not None and sidesteps < 3:
+                    sidesteps += 1
+                    await self._avoid_mining_with_food(local_state)
+                    await self._act(
+                        ActionName.MINE_BLOCK,
+                        {"pos": list(foliage.pos), "maxTicks": 60},
+                    )
+                    state = await self._state(radius=5, y_radius=3, max_blocks=1024, ore_quota=24)
+                    await self._guard(state, baseline, guard_ctx=guard_ctx)
+                    assert state.player is not None
+                    last_dist = distance3(state.player.pos, target)
+                    blocked = 0
+                    continue
+
                 sidesteps += 1
                 if sidesteps > 4:
+                    diag = self._stuck_diagnostic(local_state, local_player)
                     await self._stop()
-                    raise StuckTimeout("STUCK_TIMEOUT")
-                side = 1 if sidesteps % 2 else -1
-                yaw, _ = yaw_pitch_towards(new_player.pos, target)
-                await self._act(
-                    ActionName.LOOK_AT, {"yaw": round((yaw + 65.0 * side) % 360, 2), "pitch": 0.0}
+                    raise StuckTimeout(f"STUCK_TIMEOUT ({diag})")
+                narrow_corridor = self._is_narrow_corridor(local_state, local_player, target)
+                if narrow_corridor:
+                    corridor_step = self._corridor_axis_escape(local_state, local_player, target)
+                    if corridor_step is not None:
+                        c_kind, c_yaw = corridor_step
+                        await self._act(
+                            ActionName.MOVE_STEP, {"direction": "back", "ticks": 5}
+                        )
+                        await self._act(
+                            ActionName.LOOK_AT, {"yaw": round(c_yaw, 2), "pitch": 0.0}
+                        )
+                        if c_kind == "jump":
+                            await self._act(
+                                ActionName.MOVE_STEP,
+                                {"direction": "forward", "jump": True, "ticks": 10},
+                            )
+                        else:
+                            await self._act(
+                                ActionName.MOVE_STEP,
+                                {"direction": "forward", "ticks": 10},
+                            )
+                        state = await self._state(radius=5, y_radius=3, max_blocks=1024, ore_quota=24)
+                        await self._guard(state, baseline, guard_ctx=guard_ctx)
+                        assert state.player is not None
+                        last_dist = distance3(state.player.pos, target)
+                        blocked = 0
+                        continue
+                if sidesteps == 3:
+                    back_params: dict[str, Any] = {"direction": "back", "ticks": 6}
+                    if in_water_now:
+                        back_params["jump"] = True
+                    await self._act(ActionName.MOVE_STEP, back_params)
+                astar_unstuck = self._plan_astar_step(local_state, local_player, target)
+                escape_yaw = (
+                    astar_unstuck[1]
+                    if astar_unstuck is not None
+                    else self._find_local_escape_yaw(local_state, local_player, target, sidesteps)
                 )
-                await self._act(ActionName.MOVE_STEP, {"direction": "forward", "ticks": 10})
-                state = await self._state(radius=8, max_blocks=220)
-                await self._guard(state, baseline)
+                if escape_yaw is None:
+                    if narrow_corridor:
+                        yaw, _ = yaw_pitch_towards(local_player.pos, target)
+                        escape_yaw = yaw
+                    else:
+                        side = 1 if sidesteps % 2 else -1
+                        yaw, _ = yaw_pitch_towards(local_player.pos, target)
+                        escape_yaw = (yaw + 70.0 * side) % 360.0
+                await self._act(
+                    ActionName.LOOK_AT, {"yaw": round(escape_yaw, 2), "pitch": 0.0}
+                )
+                side_params: dict[str, Any] = {"direction": "forward", "ticks": 10}
+                if in_water_now or (astar_unstuck is not None and astar_unstuck[0] == "jump"):
+                    side_params["jump"] = True
+                await self._act(ActionName.MOVE_STEP, side_params)
+                state = await self._state(radius=5, y_radius=3, max_blocks=1024, ore_quota=24)
+                await self._guard(state, baseline, guard_ctx=guard_ctx)
                 assert state.player is not None
                 last_dist = distance3(state.player.pos, target)
                 blocked = 0
                 continue
 
-            want_jump = reduction < 0.12
+            want_jump = in_water_now and reduction < 0.15
             state = new_state
             last_dist = new_dist
 
+        diag = self._stuck_diagnostic(state, state.player) if state.player else "timeout"
         await self._stop()
-        raise StuckTimeout("STUCK_TIMEOUT")
+        raise StuckTimeout(f"STUCK_TIMEOUT ({diag})")
 
     # -- simple direct helpers ------------------------------------------
 
-    async def mine(self, x: int, y: int, z: int, *, max_ticks: int = 200) -> dict[str, Any]:
+    async def mine(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        *,
+        max_ticks: int = 200,
+        auto_tool: bool = True,
+        pickup: bool = False,
+    ) -> dict[str, Any]:
         state = await self._state(radius=8, max_blocks=220)
         self._require_world(state)
         self._require_active(state)
         await self._guard(state)
+        target_block = self._block_at(state, (x, y, z))
+        equipped_tool: str | None = None
+        if auto_tool:
+            _slot, equipped_tool = await self._ensure_tool_for_block(state, target_block)
         response = await self._act(
             ActionName.MINE_BLOCK, {"pos": [int(x), int(y), int(z)], "maxTicks": int(max_ticks)}
         )
         if not response.ok:
             raise SkillError(f"[ABORT: MINE_BLOCK] {self._error_text(response)}")
-        return {"ok": True, "action": "mine_block", "pos": [int(x), int(y), int(z)]}
+        collected: list[str] = []
+        if pickup:
+            after = await self._state(radius=8, max_blocks=220)
+            collected = await self._collect_drops(after, max_radius=8.0, all_items=True)
+        return {
+            "ok": True,
+            "action": "mine_block",
+            "pos": [int(x), int(y), int(z)],
+            "auto_tool": equipped_tool,
+            "collected": collected,
+        }
+
+    async def pickup(
+        self,
+        *,
+        radius: float = 12.0,
+        item_filter: str | None = None,
+        allow_water: bool = False,
+    ) -> dict[str, Any]:
+        """Actively scan nearby ``EntityItem`` drops and walk over to pick them up."""
+
+        state = await self._state(radius=8, max_blocks=220)
+        self._require_world(state)
+        self._require_active(state)
+        await self._guard(state)
+        collected = await self._collect_drops(
+            state,
+            max_radius=max(1.0, float(radius)),
+            all_items=True,
+            item_filter=item_filter,
+            allow_water=allow_water,
+        )
+        return {"ok": True, "collected": collected, "count": len(collected)}
 
     async def interact(
         self, x: int, y: int, z: int, *, sneak: bool = False, side: int | None = None
@@ -1760,7 +3032,7 @@ class Skills:
             if is_log_block(block)
             and abs(block.pos[0] - tx) <= 2
             and abs(block.pos[2] - tz) <= 2
-            and -1 <= block.pos[1] - ty <= 5
+            and -1 <= block.pos[1] - ty <= 14
         ]
         candidates.sort(
             key=lambda block: (
@@ -1786,18 +3058,34 @@ class Skills:
 
     @staticmethod
     def _find_axe(state: StateSnapshot) -> ItemInfo | None:
-        inventory = state.inventory
-        if inventory is None:
+        return choose_best_tool(state, "axe")
+
+    @staticmethod
+    def _find_scaffold_item(state: StateSnapshot) -> ItemInfo | None:
+        if state.inventory is None:
             return None
-        candidates = [
-            item
-            for item in inventory.slots
-            if is_axe(item) and item_has_durability(item)
-        ]
-        if not candidates:
-            return None
-        candidates.sort(key=lambda item: item.slot if item.slot is not None else 10**6)
-        return candidates[0]
+        for scaffold_id in SAFE_SCAFFOLD_IDS:
+            for item in state.inventory.slots:
+                if item.item.lower() == scaffold_id and item.count >= 1:
+                    return item
+        return None
+
+    async def _teardown_scaffolds(self, scaffolds: list[list[int]]) -> None:
+        """Remove any temporary pillar blocks placed during tall-tree felling, top to bottom."""
+
+        for pos in reversed(scaffolds):
+            try:
+                state = await self._state(radius=8, max_blocks=220)
+                if state.paused or not state.in_world or state.player is None:
+                    break
+                if state.player.is_dead or state.player.hurt_time > 0:
+                    break
+                block = self._block_at(state, pos)
+                if block is not None:
+                    await self._ensure_tool_for_block(state, block)
+                await self._act(ActionName.MINE_BLOCK, {"pos": list(pos), "maxTicks": 120})
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                continue
 
     async def chop_tree(
         self,
@@ -1806,7 +3094,7 @@ class Skills:
         radius: int = 24,
         skipped_columns: set[tuple[int, int]] | None = None,
     ) -> dict[str, Any]:
-        """Fell a whole tree, then pick up the drops around the trunk."""
+        """Fell a whole tree (including overhead canopy via reversible scaffolding), then pick up drops."""
 
         state = await self._state(radius=radius, max_blocks=220)
         self._require_world(state)
@@ -1834,64 +3122,110 @@ class Skills:
             equip_hotbar = await self._equip_item(axe, state)
             state = await self._state(radius=radius, max_blocks=220)
             await self._guard(state, baseline)
+        else:
+            await self._avoid_mining_with_food(state)
 
         await self.goto(trunk.pos[0], trunk.pos[1], trunk.pos[2], range_=3.5)
 
         logs_felled = 0
         mined: list[str] = []
         trunk_pos = list(trunk.pos)
+        placed_scaffolds: list[list[int]] = []
+        aborted_emergency = False
         attempts = 0
-        max_attempts = max_logs * 3 + 6
-        while logs_felled < max_logs and attempts < max_attempts:
-            attempts += 1
-            state = await self._state(radius=min(radius, 12), max_blocks=350)
-            await self._guard(state, baseline)
-            candidates = self._tree_logs(state.nearby_blocks, trunk)
-            if not candidates:
-                wood_scan = await self._state(radius=min(radius, 12), max_blocks=350, only_wood=True)
-                await self._guard(wood_scan, baseline)
-                candidates = self._tree_logs(wood_scan.nearby_blocks, trunk)
-            if not candidates:
-                break
-            target = candidates[0]
+        max_attempts = max_logs * 3 + 12
 
-            leaf = self._blocking_leaf(state, target)
-            if leaf is not None:
-                await self._act(
-                    ActionName.MINE_BLOCK, {"pos": list(leaf.pos), "maxTicks": 80}
-                )
+        try:
+            while logs_felled < max_logs and attempts < max_attempts:
+                attempts += 1
                 state = await self._state(radius=min(radius, 12), max_blocks=350)
                 await self._guard(state, baseline)
-                continue
+                candidates = self._tree_logs(state.nearby_blocks, trunk)
+                if not candidates:
+                    wood_scan = await self._state(radius=min(radius, 12), max_blocks=350, only_wood=True)
+                    await self._guard(wood_scan, baseline)
+                    candidates = self._tree_logs(wood_scan.nearby_blocks, trunk)
+                if not candidates:
+                    break
+                target = candidates[0]
 
-            player = state.player
-            assert player is not None
-            if distance3(player.pos, [target.pos[0], target.pos[1], target.pos[2]]) > 4.4:
-                await self.goto(target.pos[0], target.pos[1], target.pos[2], range_=2.2)
-                state = await self._state(radius=min(radius, 12), max_blocks=350)
-                await self._guard(state, baseline)
-                continue
+                leaf = self._blocking_leaf(state, target)
+                if leaf is not None:
+                    # Terrain protection: never excavate ground dirt/grass/stone while clearing leaves.
+                    if not is_protected_terrain(leaf) and list(leaf.pos) not in placed_scaffolds:
+                        await self._act(
+                            ActionName.MINE_BLOCK, {"pos": list(leaf.pos), "maxTicks": 80}
+                        )
+                        state = await self._state(radius=min(radius, 12), max_blocks=350)
+                        await self._guard(state, baseline)
+                        continue
 
-            response = await self._act(
-                ActionName.MINE_BLOCK, {"pos": list(target.pos), "maxTicks": 200}
-            )
-            if (
-                not response.ok
-                and response.error_code is ErrorCode.OUT_OF_REACH
-            ):
-                await self.goto(target.pos[0], target.pos[1], target.pos[2], range_=2.2)
+                player = state.player
+                assert player is not None
+                if distance3(player.pos, [target.pos[0] + 0.5, target.pos[1] + 0.5, target.pos[2] + 0.5]) > 4.4:
+                    if horizontal_distance(player.pos, target.pos) > 2.5:
+                        await self.goto(trunk.pos[0], trunk.pos[1], trunk.pos[2], range_=2.2)
+                        state = await self._state(radius=min(radius, 12), max_blocks=350)
+                        await self._guard(state, baseline)
+                        continue
+
+                    # Still overhead after standing under the trunk: try safe temporary scaffolding (up to 4 blocks).
+                    cur_feet = feet_y(player)
+                    if target.pos[1] > cur_feet + 4 and len(placed_scaffolds) < 4:
+                        scaffold = self._find_scaffold_item(state)
+                        if scaffold is not None:
+                            await self._equip_item(scaffold, state)
+                            px = int(math.floor(player.pos[0]))
+                            pz = int(math.floor(player.pos[2]))
+                            await self._act(ActionName.LOOK_AT, {"yaw": round(player.yaw, 2), "pitch": 88.0})
+                            await self._act(ActionName.MOVE_STEP, {"direction": "jump", "ticks": 4})
+                            place_resp = await self._act(
+                                ActionName.INTERACT_BLOCK,
+                                {"pos": [px, cur_feet - 1, pz], "side": 1},
+                            )
+                            if place_resp.ok:
+                                placed_scaffolds.append([px, cur_feet, pz])
+                                if axe is not None:
+                                    state = await self._state(radius=min(radius, 12), max_blocks=350)
+                                    await self._guard(state, baseline)
+                                    re_axe = self._find_axe(state)
+                                    if re_axe is not None:
+                                        await self._equip_item(re_axe, state)
+                                continue
+                    await self.goto(target.pos[0], target.pos[1], target.pos[2], range_=2.2)
+                    state = await self._state(radius=min(radius, 12), max_blocks=350)
+                    await self._guard(state, baseline)
+                    continue
+
                 response = await self._act(
                     ActionName.MINE_BLOCK, {"pos": list(target.pos), "maxTicks": 200}
                 )
-            if not response.ok:
-                raise SkillError(f"[ABORT: MINE_BLOCK] {self._error_text(response)}")
+                if (
+                    not response.ok
+                    and response.error_code is ErrorCode.OUT_OF_REACH
+                ):
+                    await self.goto(target.pos[0], target.pos[1], target.pos[2], range_=2.2)
+                    response = await self._act(
+                        ActionName.MINE_BLOCK, {"pos": list(target.pos), "maxTicks": 200}
+                    )
+                if not response.ok:
+                    raise SkillError(f"[ABORT: MINE_BLOCK] {self._error_text(response)}")
 
-            logs_felled += 1
-            mined.append(f"{target.display_name or target.block}@{_fmt_pos(target.pos)}")
-            state = await self._state(radius=min(radius, 12), max_blocks=350)
-            await self._guard(state, baseline)
+                logs_felled += 1
+                mined.append(f"{target.display_name or target.block}@{_fmt_pos(target.pos)}")
+                state = await self._state(radius=min(radius, 12), max_blocks=350)
+                await self._guard(state, baseline)
+        except (EmergencyAbort, BridgePaused):
+            aborted_emergency = True
+            raise
+        finally:
+            if placed_scaffolds and not aborted_emergency:
+                await self._teardown_scaffolds(placed_scaffolds)
 
-        collected = await self._collect_drops(state) if state else []
+        collected = await self._collect_drops(
+            state,
+            all_items=bool(placed_scaffolds),
+        ) if state else []
         after_state = await self._state(radius=8, max_blocks=220)
         await self._guard(after_state, baseline)
         wood_after = self._count_wood_in_inventory(after_state)
@@ -1902,22 +3236,68 @@ class Skills:
             "inventory_wood": wood_after,
             "trunk": trunk_pos,
             "axe_hotbar": equip_hotbar,
+            "scaffolds_used": len(placed_scaffolds),
             "collected": collected,
             "mined": mined,
         }
 
-    async def _collect_drops(self, state: StateSnapshot) -> list[str]:
+    async def _collect_drops(
+        self,
+        state: StateSnapshot,
+        *,
+        max_radius: float = 12.0,
+        all_items: bool = False,
+        item_filter: str | None = None,
+        allow_water: bool = False,
+        max_dy: float = 3.5,
+        per_drop_timeout: float = 12.0,
+        total_timeout: float = 30.0,
+        max_drops: int = 12,
+    ) -> list[str]:
         collected: list[str] = []
         if self.drop_delay:
             await self._sleep(self.drop_delay)
         state = await self._state(radius=8, max_blocks=220)
+        player_feet = feet_y(state.player) if state.player is not None else None
         candidates = [
             drop
             for drop in state.nearby_drops
-            if (drop.dist is None or drop.dist <= 12.0) and is_pickup_item(drop.item)
+            if (drop.dist is None or drop.dist <= max_radius)
+            and (
+                player_feet is None
+                or abs(float(drop.pos[1]) - (player_feet + 0.5)) <= max_dy
+            )
+            and (
+                (item_filter is not None and drop.item is not None and item_matches(drop.item, item_filter))
+                or (item_filter is None and (all_items or is_pickup_item(drop.item)))
+            )
+            and (
+                allow_water
+                or (
+                    not self._is_water_pos(
+                        state,
+                        int(math.floor(drop.pos[0])),
+                        int(math.floor(drop.pos[1])),
+                        int(math.floor(drop.pos[2])),
+                    )
+                    and (
+                        not is_low_value_drop(drop.item)
+                        or not self._is_water_edge_pos(
+                            state,
+                            int(math.floor(drop.pos[0])),
+                            int(math.floor(drop.pos[1])),
+                            int(math.floor(drop.pos[2])),
+                        )
+                    )
+                )
+            )
         ]
         candidates.sort(key=lambda drop: drop.dist if drop.dist is not None else 1e9)
-        for drop in candidates:
+        overall_deadline = time.monotonic() + max(0.5, float(total_timeout))
+        for drop in candidates[: max(1, int(max_drops))]:
+            remaining = overall_deadline - time.monotonic()
+            if remaining <= 0.25:
+                break
             await self._guard(state)
             try:
                 await self.goto(
@@ -1925,9 +3305,11 @@ class Skills:
                     int(math.floor(drop.pos[1])),
                     int(math.floor(drop.pos[2])),
                     range_=1.2,
+                    timeout=min(float(per_drop_timeout), remaining),
+                    max_iterations=45,
                 )
             except (HazardAbort, StuckTimeout):
-                # Skip a single unreachable drop (e.g. fell into deep water) rather than failing the tree.
+                # Skip a single unreachable drop (e.g. deep water / walled ledge) without stalling.
                 state = await self._state(radius=8, max_blocks=220)
                 continue
             label = drop.label()
@@ -1955,11 +3337,15 @@ class Skills:
 
     @staticmethod
     def _split_storage_slots(open_gui: OpenGuiInfo) -> tuple[list[Any], list[Any]]:
-        """Partition ``open_gui.container_slots`` into ``(storage_slots, player_slots)``."""
+        """Partition ``open_gui.container_slots`` into ``(storage_slots, player_slots)``, skipping phantom slots."""
 
         slots = list(open_gui.container_slots)
         if any(slot.is_player_inventory is not None for slot in slots):
-            storage = [slot for slot in slots if slot.is_player_inventory is False]
+            storage = [
+                slot
+                for slot in slots
+                if slot.is_player_inventory is False and not bool(getattr(slot, "is_phantom", False))
+            ]
             player = [slot for slot in slots if slot.is_player_inventory is True]
             return storage, player
         # Legacy fallback when isPlayerInventory is absent: last 36 slots belong to the player.
@@ -1967,7 +3353,8 @@ class Skills:
         if len(ordered) <= 36:
             return [], ordered
         cutoff = len(ordered) - 36
-        return ordered[:cutoff], ordered[cutoff:]
+        storage = [slot for slot in ordered[:cutoff] if not bool(getattr(slot, "is_phantom", False))]
+        return storage, ordered[cutoff:]
 
     @staticmethod
     def _storage_has_space(storage_slots: Sequence[Any], stack: ItemInfo) -> bool:
@@ -2006,6 +3393,12 @@ class Skills:
             state = await self._state(radius=8, max_blocks=220)
             await self._guard(state, baseline)
             if state.gui_open and state.open_gui is not None:
+                if is_tinkers_gui(state.open_gui):
+                    await self._act(ActionName.CLOSE_GUI, {})
+                    raise SkillError(
+                        f"[ABORT: UNEXPECTED_GUI] opened Tinkers station GUI "
+                        f"({tinkers_gui_kind(state.open_gui)}) instead of storage chest"
+                    )
                 storage_slots, _ = self._split_storage_slots(state.open_gui)
                 if storage_slots:
                     return state
@@ -2037,6 +3430,12 @@ class Skills:
             if chest_pos is not None
             else self._find_chest_block(state)
         )
+        if target_chest is None and chest_pos is None:
+            chest_scan = await self._state(
+                radius=24, max_blocks=256, block_filter=STATION_FILTERS["chest"][0]
+            )
+            await self._guard(chest_scan, baseline)
+            target_chest = self._find_chest_block(chest_scan)
         if target_chest is None:
             raise SkillError("[ABORT: NO_CHEST] no chest found nearby and --chest was not provided")
         if before_count <= keep:
@@ -2152,6 +3551,12 @@ class Skills:
             if chest_pos is not None
             else self._find_chest_block(state)
         )
+        if target_chest is None and chest_pos is None:
+            chest_scan = await self._state(
+                radius=24, max_blocks=256, block_filter=STATION_FILTERS["chest"][0]
+            )
+            await self._guard(chest_scan, baseline)
+            target_chest = self._find_chest_block(chest_scan)
         if target_chest is None:
             raise SkillError("[ABORT: NO_CHEST] no chest found nearby and --chest was not provided")
 
@@ -2488,8 +3893,41 @@ class Skills:
         foods.sort(key=lambda item: (item.slot if item.slot is not None else 10**6))
         return foods
 
+    def _active_food_cooldowns(self, now: float | None = None) -> set[str]:
+        cur = time.time() if now is None else now
+        merged: dict[str, float] = dict(self._food_cooldowns)
+        if self.food_cooldown_path is not None and self.food_cooldown_path.is_file():
+            try:
+                raw = json.loads(self.food_cooldown_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for key, expiry in raw.items():
+                        if isinstance(expiry, (int, float)):
+                            merged[str(key)] = max(merged.get(str(key), 0.0), float(expiry))
+            except (OSError, json.JSONDecodeError):
+                pass
+        active = {key: exp for key, exp in merged.items() if exp > cur}
+        self._food_cooldowns = dict(active)
+        return set(active)
+
+    def _update_food_cooldown(self, key: str, *, cooldown: bool) -> None:
+        now = time.time()
+        self._active_food_cooldowns(now)
+        if cooldown and self.food_cooldown_seconds > 0:
+            self._food_cooldowns[key] = now + self.food_cooldown_seconds
+        else:
+            self._food_cooldowns.pop(key, None)
+        if self.food_cooldown_path is not None:
+            try:
+                self.food_cooldown_path.parent.mkdir(parents=True, exist_ok=True)
+                self.food_cooldown_path.write_text(
+                    json.dumps(self._food_cooldowns, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
     async def eat(self, *, target_food: int = 18) -> dict[str, Any]:
-        """Eat safe food until ``food >= target_food`` (SoL aware)."""
+        """Eat safe food or Spice of Life lunchbag until ``food >= target_food``."""
 
         state = await self._state(radius=8, max_blocks=220)
         self._require_world(state)
@@ -2507,6 +3945,7 @@ class Skills:
             }
 
         exhausted: set[tuple[str, int]] = set()
+        zero_gain_counts: dict[tuple[str, int], int] = {}
         eaten: list[dict[str, Any]] = []
         for _ in range(16):
             state = await self._state(radius=8, max_blocks=220)
@@ -2515,14 +3954,22 @@ class Skills:
             assert player is not None
             if player.food >= target_food:
                 break
-            candidates = [
+            cooldowns = self._active_food_cooldowns()
+            safe_list = [
                 item
                 for item in self._safe_foods(state)
                 if (item.item, item.meta) not in exhausted
             ]
-            if not candidates:
+            # Prefer foods NOT on diminishing-returns cooldown while keeping slot order within each tier.
+            safe_list.sort(
+                key=lambda item: (
+                    1 if f"{item.item}:{item.meta}" in cooldowns else 0,
+                    item.slot if item.slot is not None else 10**6,
+                )
+            )
+            if not safe_list:
                 break
-            choice = candidates[0]
+            choice = safe_list[0]
             hotbar_slot = await self._equip_item(choice, state)
             state = await self._state(radius=8, max_blocks=220)
             await self._guard(state)
@@ -2535,7 +3982,11 @@ class Skills:
             state = await self._state(radius=8, max_blocks=220)
             await self._guard(state)
             after_food = state.player.food if state.player else before_food
+            key_pair = (choice.item, choice.meta)
+            key_str = f"{choice.item}:{choice.meta}"
             if after_food > before_food:
+                self._update_food_cooldown(key_str, cooldown=False)
+                zero_gain_counts.pop(key_pair, None)
                 eaten.append(
                     {
                         "item": choice.display_name,
@@ -2546,7 +3997,17 @@ class Skills:
                     }
                 )
             else:
-                exhausted.add((choice.item, choice.meta))
+                fails = zero_gain_counts.get(key_pair, 0) + 1
+                zero_gain_counts[key_pair] = fails
+                # Food containers (lunchbag/lunchbox) may cycle internal food on use, allow extra retry.
+                max_tries = (
+                    min(3, max(2, len(choice.lunchbag_contents)))
+                    if is_food_container_item(choice)
+                    else 1
+                )
+                if fails >= max_tries:
+                    exhausted.add(key_pair)
+                    self._update_food_cooldown(key_str, cooldown=True)
 
         state = await self._state(radius=8, max_blocks=220)
         final_food = state.player.food if state.player else 0
@@ -2614,7 +4075,9 @@ class Skills:
 
         table = self._find_crafting_table(state)
         if table is None:
-            state = await self._state(radius=24, max_blocks=300)
+            state = await self._state(
+                radius=24, max_blocks=300, block_filter=STATION_FILTERS["crafting_table"][0]
+            )
             table = self._find_crafting_table(state)
         if table is None:
             raise CraftError("no crafting_table found within 24 blocks for a 3x3 recipe")
@@ -2663,14 +4126,50 @@ class Skills:
                 {"slot": source_container_slot, "button": 0, "mode": 0},
             )
 
+    def _resolve_consistent_queries(
+        self,
+        state: StateSnapshot,
+        grid: Mapping[int, str],
+    ) -> dict[int, str]:
+        """Resolve repeated wood/material queries to a single ``(item, meta)`` variant."""
+
+        counts_needed: dict[str, int] = {}
+        for query in grid.values():
+            norm = query.strip().lower()
+            if norm in ("planks", "plank", "log", "logs", "wood", "wool", "any_wool", "slab"):
+                counts_needed[norm] = counts_needed.get(norm, 0) + 1
+
+        resolved_queries: dict[str, str] = {}
+        if state.inventory is not None:
+            for norm, needed in counts_needed.items():
+                if needed < 2:
+                    continue
+                variant_totals: dict[tuple[str, int], int] = {}
+                for slot_item in state.inventory.slots:
+                    if item_matches(slot_item, norm):
+                        key = (slot_item.item, slot_item.meta)
+                        variant_totals[key] = variant_totals.get(key, 0) + slot_item.count
+                for (item_id, meta), total in sorted(
+                    variant_totals.items(), key=lambda pair: (-pair[1], pair[0][1])
+                ):
+                    if total >= needed:
+                        resolved_queries[norm] = f"{item_id}:{meta}"
+                        break
+
+        return {
+            slot: resolved_queries.get(query.strip().lower(), query)
+            for slot, query in grid.items()
+        }
+
     async def _place_grid(
         self,
         state: StateSnapshot,
         layout: GuiLayout,
         grid: Mapping[int, str],
     ) -> StateSnapshot:
-        for grid_slot in sorted(grid):
-            query = grid[grid_slot]
+        consistent = self._resolve_consistent_queries(state, grid)
+        for grid_slot in sorted(consistent):
+            query = consistent[grid_slot]
             item = self._find_item(state, query)
             if item is None:
                 raise CraftError(
@@ -2814,6 +4313,601 @@ class Skills:
             "crafted": crafted,
         }
 
+    async def station(
+        self,
+        kind: str = "crafting_table",
+        *,
+        open_: bool = False,
+        radius: int = 24,
+    ) -> dict[str, Any]:
+        """Dynamically locate the nearest workstation (multiplayer-resilient), optionally navigate & open."""
+
+        norm = (kind or "crafting_table").strip().lower().replace("-", "_")
+        aliases = {"table": "crafting_table", "workbench": "crafting_table", "tic": "tinkers"}
+        norm = aliases.get(norm, norm)
+        if norm not in STATION_FILTERS:
+            raise SkillError(
+                f"[ABORT: INVALID_STATION] unsupported station {kind!r}; expected one of: "
+                + ", ".join(sorted(STATION_FILTERS))
+            )
+        block_filter, match_tokens = STATION_FILTERS[norm]
+        scan_radius = max(4, min(32, int(radius)))
+        state = await self._state(radius=scan_radius, max_blocks=256, block_filter=block_filter)
+        self._require_world(state)
+        matches = [
+            b
+            for b in state.nearby_blocks
+            if any(
+                tok in f"{b.block} {b.display_name}".lower()
+                for tok in match_tokens
+            )
+            and not (norm == "chest" and "ender_chest" in b.block.lower())
+        ]
+        matches.sort(key=lambda b: b.dist if b.dist is not None else 1e9)
+        if not matches:
+            raise SkillError(f"[ABORT: STATION_NOT_FOUND] no {norm} found within {scan_radius} blocks")
+        chosen = matches[0]
+        gui_info: dict[str, Any] | None = None
+        if open_:
+            self._require_active(state)
+            await self._guard(state)
+            await self.goto(chosen.pos[0], chosen.pos[1], chosen.pos[2], range_=3.5)
+            resp = await self._act(ActionName.INTERACT_BLOCK, {"pos": list(chosen.pos)})
+            if not resp.ok:
+                raise SkillError(f"[ABORT: OPEN_STATION] {self._error_text(resp)}")
+            after = await self._state(radius=8, max_blocks=128)
+            if after.open_gui is not None and after.open_gui.is_open:
+                gui_info = {
+                    "guiClass": after.open_gui.gui_class,
+                    "stationKind": tinkers_gui_kind(after.open_gui)
+                    or (after.open_gui.gui_meta or {}).get("stationKind"),
+                    "isTinkersGui": is_tinkers_gui(after.open_gui),
+                }
+        return {
+            "ok": True,
+            "kind": norm,
+            "block": chosen.block,
+            "displayName": chosen.display_name,
+            "pos": list(chosen.pos),
+            "dist": chosen.dist,
+            "opened": gui_info,
+        }
+
+    async def chat(self, message: str) -> dict[str, Any]:
+        """Send a controlled chat line or slash command (e.g. ``/home``) via ``send_chat``."""
+
+        state = await self._state(radius=4, max_blocks=32)
+        self._require_world(state)
+        self._require_active(state)
+        response = await self._act(ActionName.SEND_CHAT, {"message": str(message)}, preempt=False)
+        if not response.ok:
+            raise SkillError(f"[ABORT: SEND_CHAT] {self._error_text(response)}")
+        return {"ok": True, **(response.data or {})}
+
+    async def recipe(
+        self,
+        query: str,
+        *,
+        mode: str = "crafting",
+        handler: str | None = None,
+        max_recipes: int = 8,
+        as_json: bool = False,
+    ) -> str | dict[str, Any]:
+        """Query NEI / crafting recipes on the live client (read-only; works while PAUSED)."""
+
+        data = await self.client.get_recipes(
+            query,
+            mode="usage" if str(mode).lower() == "usage" else "crafting",
+            handler=handler,
+            max_recipes=max(1, min(32, int(max_recipes))),
+        )
+        payload = {"ok": bool(data.get("available", True)), **data}
+        if as_json:
+            return payload
+
+        recipes = payload.get("recipes") or []
+        lines = [
+            f"NEI Recipe Query: {payload.get('query')!r} (mode={payload.get('mode', mode)}, "
+            f"source={payload.get('source', '?')}, count={len(recipes)})"
+        ]
+        if not recipes:
+            lines.append("  (no matching recipes found; verify item id/displayName)")
+            return "\n".join(lines)
+        for idx, rec in enumerate(recipes, 1):
+            outs = ", ".join(
+                f"{o.get('displayName', o.get('item'))} [{o.get('item')}:{o.get('meta', 0)}] x{o.get('count', 1)}"
+                for o in (rec.get("outputs") or [])
+            ) or "?"
+            lines.append(f"  [{idx}] {rec.get('handlerName', '?')} -> {outs}")
+            if rec.get("gridSpec"):
+                lines.append(f"      craft_grid: {rec['gridSpec']}")
+            ings: list[str] = []
+            for ing in rec.get("ingredients") or []:
+                slot_prefix = f"#{ing['gridSlot']}:" if "gridSlot" in ing else ""
+                alts = ing.get("alternatives") or []
+                alt_txt = (
+                    f" (+{len(alts) - 1} alts)"
+                    if len(alts) > 1
+                    else ""
+                )
+                ings.append(
+                    f"{slot_prefix}{ing.get('displayName', ing.get('item'))} "
+                    f"[{ing.get('item')}:{ing.get('meta', 0)} x{ing.get('count', 1)}]{alt_txt}"
+                )
+            lines.append("      ingredients: " + (", ".join(ings) if ings else "(none)"))
+            others = rec.get("others") or []
+            if others:
+                oth_txt = ", ".join(
+                    f"{o.get('displayName', o.get('item'))} [{o.get('item')}:{o.get('meta', 0)}]"
+                    for o in others
+                )
+                lines.append(f"      catalysts/others: {oth_txt}")
+        return "\n".join(lines)
+
+    # -- survival, generic resource gathering, combat, GUI, triggers ----
+
+    async def gather_block(
+        self,
+        block_filter: str,
+        *,
+        target: int = 16,
+        radius: int = 24,
+        max_search_radius: int = 64,
+        chest_pos: Sequence[int] | None = None,
+        allow_night: bool = False,
+    ) -> dict[str, Any]:
+        """Gather target blocks (gravel/clay/sand/garden/ores) with auto-tool, pickup & spiral search."""
+
+        target = max(1, int(target))
+        radius = max(4, min(32, int(radius)))
+        state = await self._state(radius=16, max_blocks=350)
+        self._require_world(state)
+        self._require_active(state)
+        assert state.player is not None
+        baseline = state.player.health
+        await self._guard(state, baseline)
+
+        home_x = int(math.floor(state.player.pos[0]))
+        home_y = feet_y(state.player)
+        home_z = int(math.floor(state.player.pos[2]))
+        waypoints = self.generate_spiral_waypoints(
+            home_x,
+            home_z,
+            step_radius=max(16, int(radius * 0.75)),
+            max_radius=max(radius, int(max_search_radius)),
+        )
+        wp_idx = 0
+        mined_count = 0
+        skipped: set[tuple[int, int, int]] = set()
+        drop_query = block_filter.split(",", 1)[0].strip()
+
+        for _ in range(max(16, target * 3)):
+            if mined_count >= target:
+                break
+            state = await self._state(radius=radius, max_blocks=256, block_filter=block_filter)
+            await self._guard(state, baseline)
+            assert state.player is not None
+            if (
+                not allow_night
+                and state.player.world_time is not None
+                and 12800 <= (state.player.world_time % 24000) < 23000
+            ):
+                raise SkillError(
+                    f"[ABORT: NIGHTFALL_SAFETY] nightfall reached after mining {mined_count}/{target} {block_filter!r}"
+                )
+            if state.player.food <= 12 and self._safe_foods(state):
+                await self.eat(target_food=18)
+                state = await self._state(radius=radius, max_blocks=256, block_filter=block_filter)
+                await self._guard(state, baseline)
+
+            def _block_priority(b: BlockInfo) -> tuple[int, float]:
+                above = self._block_at(state, (b.pos[0], b.pos[1] + 1, b.pos[2]))
+                underwater = 1 if (above is not None and "water" in above.block.lower()) else 0
+                return (underwater, b.dist if b.dist is not None else 1e9)
+
+            candidates = [
+                b for b in state.nearby_blocks if (b.pos[0], b.pos[1], b.pos[2]) not in skipped
+            ]
+            candidates.sort(key=_block_priority)
+            while not candidates and wp_idx < len(waypoints):
+                wx, wz = waypoints[wp_idx]
+                wp_idx += 1
+                try:
+                    await self.goto(wx, home_y, wz, range_=4.5, timeout=28.0)
+                except (HazardAbort, StuckTimeout):
+                    pass
+                state = await self._state(radius=radius, max_blocks=256, block_filter=block_filter)
+                await self._guard(state, baseline)
+                candidates = [
+                    b for b in state.nearby_blocks if (b.pos[0], b.pos[1], b.pos[2]) not in skipped
+                ]
+                candidates.sort(key=_block_priority)
+
+            if not candidates:
+                break
+            chosen = candidates[0]
+            key = (chosen.pos[0], chosen.pos[1], chosen.pos[2])
+            shore_resource = any(tok in drop_query.lower() for tok in ("clay", "sand", "gravel"))
+            try:
+                await self.goto(chosen.pos[0], chosen.pos[1], chosen.pos[2], range_=3.5)
+                await self.mine(chosen.pos[0], chosen.pos[1], chosen.pos[2], auto_tool=True, pickup=False)
+                mined_count += 1
+                await self._collect_drops(
+                    state,
+                    max_radius=8.0,
+                    all_items=True,
+                    item_filter=drop_query,
+                    allow_water=shore_resource,
+                )
+            except (HazardAbort, StuckTimeout, SkillError):
+                skipped.add(key)
+
+        if chest_pos is not None:
+            await self.deposit(drop_query, chest_pos=chest_pos, keep=0)
+        return {
+            "ok": True,
+            "filter": block_filter,
+            "target": target,
+            "mined": mined_count,
+            "waypoints_visited": wp_idx,
+        }
+
+    async def retreat(
+        self,
+        *,
+        home: Sequence[int] | None = None,
+        eat_food: bool = True,
+        target_food: int = 18,
+    ) -> dict[str, Any]:
+        """Retreat away from hostiles or back to *home* with sprint, then optionally eat."""
+
+        state = await self._state(radius=8, max_blocks=220)
+        self._require_world(state)
+        self._require_active(state)
+        player = state.player
+        assert player is not None
+
+        moved_to: list[int] | None = None
+        if home is not None:
+            hx, hy, hz = int(home[0]), int(home[1]), int(home[2])
+            moved_to = [hx, hy, hz]
+            try:
+                await self.goto(hx, hy, hz, range_=3.5, timeout=30.0, sprint=True)
+            except (HazardAbort, StuckTimeout):
+                pass
+        else:
+            hostiles = sorted(
+                state.nearby_hostiles,
+                key=lambda h: h.dist if h.dist is not None else 1e9,
+            )
+            if hostiles:
+                h = hostiles[0]
+                dx = player.pos[0] - h.pos[0]
+                dz = player.pos[2] - h.pos[2]
+                norm = math.hypot(dx, dz) or 1.0
+                dest_x = int(math.floor(player.pos[0] + (dx / norm) * 14.0))
+                dest_z = int(math.floor(player.pos[2] + (dz / norm) * 14.0))
+                moved_to = [dest_x, feet_y(player), dest_z]
+                try:
+                    await self.goto(dest_x, feet_y(player), dest_z, range_=3.5, timeout=20.0, sprint=True)
+                except (HazardAbort, StuckTimeout):
+                    pass
+
+        ate: dict[str, Any] | None = None
+        state = await self._state(radius=8, max_blocks=220)
+        if eat_food and state.player and state.player.food <= 16 and self._safe_foods(state):
+            try:
+                ate = await self.eat(target_food=target_food)
+            except SkillError:
+                ate = None
+        return {
+            "ok": True,
+            "retreated_to": moved_to,
+            "ate": ate,
+            "health": state.player.health if state.player else None,
+            "food": state.player.food if state.player else None,
+        }
+
+    async def attack(
+        self,
+        *,
+        entity_id: int | None = None,
+        max_range: float = 4.5,
+        equip_weapon: bool = True,
+    ) -> dict[str, Any]:
+        """Equip best sword/axe and attack a nearby entity."""
+
+        state = await self._state(radius=8, max_blocks=220)
+        self._require_world(state)
+        self._require_active(state)
+        await self._guard(state)
+
+        weapon: ItemInfo | None = None
+        if equip_weapon:
+            weapon = choose_best_tool(state, "sword") or choose_best_tool(state, "axe")
+            if weapon is not None:
+                await self._equip_item(weapon, state)
+        params: dict[str, Any] = {"maxRange": float(max_range)}
+        if entity_id is not None:
+            params["entityId"] = int(entity_id)
+        response = await self._act(ActionName.ATTACK_ENTITY, params)
+        if not response.ok:
+            raise SkillError(f"[ABORT: ATTACK_ENTITY] {self._error_text(response)}")
+        return {"ok": True, "weapon": weapon.display_name if weapon else "hand", **(response.data or {})}
+
+    async def gui_click(
+        self,
+        *,
+        x: float | None = None,
+        y: float | None = None,
+        normalized: bool = False,
+        button: int = 0,
+        key_code: int | None = None,
+        key_char: str | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a generic mouse click or key press inside any open GUI."""
+
+        state = await self._state(radius=4, max_blocks=64)
+        self._require_active(state)
+        params: dict[str, Any] = {"button": int(button), "normalized": bool(normalized)}
+        if x is not None:
+            params["x"] = float(x)
+        if y is not None:
+            params["y"] = float(y)
+        if key_code is not None:
+            params["keyCode"] = int(key_code)
+        if key_char is not None:
+            params["keyChar"] = str(key_char)
+        response = await self._act(ActionName.GUI_CLICK, params)
+        if not response.ok:
+            raise SkillError(f"[ABORT: GUI_CLICK] {self._error_text(response)}")
+        return {"ok": True, **(response.data or {})}
+
+    async def triggers(self, *, ack: bool = False) -> dict[str, Any]:
+        """Fetch (and optionally clear) pending in-game ``/ai`` triggers."""
+
+        data = await self.client.get_triggers(ack=ack)
+        return {"ok": True, **data}
+
+    async def watch(
+        self,
+        *,
+        interval: float = 1.0,
+        timeout: float = 60.0,
+        ack: bool = True,
+    ) -> dict[str, Any]:
+        """Wait until an in-game ``/ai <instruction>`` trigger arrives or *timeout* elapses."""
+
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        step_sleep = max(0.1, float(interval))
+        while time.monotonic() < deadline:
+            data = await self.client.get_triggers(ack=False)
+            items = data.get("triggers") or []
+            if items:
+                if ack:
+                    await self.client.ack_triggers(up_to_id=items[-1].get("id"))
+                return {"ok": True, "triggered": True, "count": len(items), "triggers": items}
+            await self._sleep(step_sleep)
+        return {"ok": True, "triggered": False, "count": 0, "triggers": []}
+
+    async def run_macro_steps(self, steps: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        """Execute a sequence of stored macro CLI steps (e.g. ``{"command": "eat", "args": {...}}``)."""
+
+        results: list[dict[str, Any]] = []
+        for idx, step in enumerate(steps):
+            cmd = str(step.get("command", "")).strip()
+            params = dict(step.get("args") or {})
+            if cmd == "goto":
+                res = await self.goto(params["x"], params["y"], params["z"], range_=float(params.get("range", 3.5)))
+            elif cmd == "chop_tree":
+                res = await self.chop_tree(max_logs=int(params.get("max_logs", 16)), radius=int(params.get("radius", 24)))
+            elif cmd == "craft":
+                res = await self.craft(str(params["spec"]), count=int(params.get("count", 1)), station=str(params.get("station", "auto")))
+            elif cmd == "eat":
+                res = await self.eat(target_food=int(params.get("target_food", 18)))
+            elif cmd == "equip":
+                res = await self.equip(str(params["query"]))
+            elif cmd == "pickup":
+                res = await self.pickup(radius=float(params.get("radius", 12.0)))
+            elif cmd == "deposit":
+                res = await self.deposit(str(params.get("item_query", "log")), keep=int(params.get("keep", 0)))
+            elif cmd == "withdraw":
+                res = await self.withdraw(str(params["item_query"]), count=int(params.get("count", 64)))
+            elif cmd == "mine":
+                res = await self.mine(int(params["x"]), int(params["y"]), int(params["z"]), pickup=bool(params.get("pickup", False)))
+            elif cmd == "interact":
+                res = await self.interact(int(params["x"]), int(params["y"]), int(params["z"]), sneak=bool(params.get("sneak", False)))
+            elif cmd == "screenshot":
+                res = await self.screenshot(as_json=True)  # type: ignore[assignment]
+            else:
+                raise SkillError(f"[ABORT: MACRO_STEP] step #{idx} uses unsupported command {cmd!r}")
+            results.append({"step": idx, "command": cmd, "result": res})
+        return {"ok": True, "steps_executed": len(results), "results": results}
+
+    async def summarize(
+        self,
+        *,
+        milestone: str | None = None,
+        note: str | None = None,
+        next_step: str | None = None,
+        memory_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Collect current world/base/inventory snapshot and append/update rolling memory."""
+
+        state = await self._state(radius=16, max_blocks=512)
+        data = build_status_data(state, 16)
+        target_path = Path(memory_path) if memory_path is not None else DEFAULT_MEMORY_PATH
+        updated_text = update_memory_markdown(
+            target_path.read_text(encoding="utf-8") if target_path.is_file() else "",
+            data,
+            milestone=milestone,
+            note=note,
+            next_step=next_step,
+        )
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(updated_text, encoding="utf-8")
+        return {
+            "ok": True,
+            "memoryPath": str(target_path),
+            "player": data.get("player"),
+            "interactiveCount": len(data["blocks"]["interactive"]),
+            "inventoryStacks": len(data.get("inventory") or []),
+        }
+
+
+def load_macros(path: Path | None = None) -> dict[str, dict[str, Any]]:
+    target = Path(path) if path is not None else DEFAULT_MACROS_PATH
+    if not target.is_file():
+        return {}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_macro_entry(
+    name: str,
+    steps: list[dict[str, Any]],
+    *,
+    description: str = "",
+    path: Path | None = None,
+) -> Path:
+    key = name.strip()
+    if not key:
+        raise SkillError("[ABORT: INVALID_MACRO] macro name must not be empty")
+    target = Path(path) if path is not None else DEFAULT_MACROS_PATH
+    registry = load_macros(target)
+    registry[key] = {
+        "description": description.strip(),
+        "updatedAt": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "steps": steps,
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8")
+    return target
+
+
+def delete_macro_entry(name: str, *, path: Path | None = None) -> bool:
+    target = Path(path) if path is not None else DEFAULT_MACROS_PATH
+    registry = load_macros(target)
+    if name not in registry:
+        return False
+    del registry[name]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8")
+    return True
+
+
+def update_memory_markdown(
+    existing_text: str,
+    status_data: Mapping[str, Any],
+    *,
+    milestone: str | None = None,
+    note: str | None = None,
+    next_step: str | None = None,
+) -> str:
+    """Merge live coordinates, tools and session summary into *AGENT_MEMORY.md*."""
+
+    now_str = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    player = status_data.get("player") or {}
+    feet = player.get("feet")
+    pos_str = _fmt_pos(feet) if feet else "unknown"
+    dim_str = str(player.get("dimension", "?"))
+    hp_str = f"{_fmt(player.get('health'))}/{_fmt(player.get('maxHealth'))}"
+    food_str = str(player.get("food", "?"))
+
+    interactive = status_data.get("blocks", {}).get("interactive") or []
+    inv = status_data.get("inventory") or []
+    inv_summary = ", ".join(
+        f"{entry['displayName']} x{entry['count']}" for entry in inv[:10]
+    ) or "(empty)"
+    base_lines = [
+        f"| {entry['displayName']} (`{entry['block']}`) | {dim_str} | `{list(entry['pos'])}` | d={_fmt(entry.get('dist'))} |"
+        for entry in interactive[:8]
+    ]
+
+    summary_block = "\n".join(
+        [
+            "## 自动汇总快照 (Latest Auto Summary)",
+            f"- **更新时间**: `{now_str}`",
+            f"- **位置与状态**: 维度 `{dim_str}` 坐标 `{pos_str}` | HP `{hp_str}` | Food `{food_str}`",
+            f"- **背包摘要**: {inv_summary}",
+            *([f"- **阶段里程碑**: {milestone}"] if milestone else []),
+            *([f"- **经验/备忘**: {note}"] if note else []),
+            *([f"- **下一步**: {next_step}"] if next_step else []),
+            "",
+            "### 周边交互方块",
+            "| 设施 | 维度 | 坐标 `[x, y, z]` | 距离 |",
+            "| :--- | :---: | :---: | :---: |",
+            *(base_lines or ["| (暂无) | - | - | - |"]),
+            "",
+        ]
+    )
+
+    marker = "## 自动汇总快照 (Latest Auto Summary)"
+    if existing_text.strip():
+        idx = existing_text.find(marker)
+        head = existing_text[:idx].rstrip() if idx >= 0 else existing_text.rstrip()
+        return head + "\n\n" + summary_block
+    return "# GTNH 自主游玩滚动记忆 (`AGENT_MEMORY.md`)\n\n" + summary_block
+
+
+def render_help_text(topic: str | None = None) -> str:
+    """Offline self-documentation rendered by ``python skills_cli.py help``."""
+
+    all_help = """GTNH AI Bridge CLI (`skills_cli.py`) — 纯本地操控工具集 (127.0.0.1:17710)
+
+定位说明:
+  本工具专注在"状态感知、精准移动、工具匹配、方块/实体/容器/GUI 交互与截图"的可靠控制底座。
+  任务书进度与自主策略请使用独立模块 `quest_cli.py`（control vs strategy 分离）。
+
+常用命令速览:
+  status [--radius 16] [--json]               查看玩家位置、血量/饥饿、手持/副手/护甲、周边方块/掉落物、/ai 触发队列
+  help [topic]                                离线显示本操控说明与注意事项
+  resume / pause                              激活或暂停 AI 控制权 (游戏内按 F8 随时急停接管)
+  screenshot [--output <path>] [--json]       OpenGL 原生截图 (每次落盘到 shots/view_*.png + 刷新 latest_view.png，返回 sha256)
+  recipe <query> [--mode crafting|usage] [--handler H] 查 NEI 配方与前置材料 (合成前必先查 NEI，严禁盲猜试错!)
+  scan <filter> [--radius 24]                 按过滤器专项扫描方块 (如: gravel,clay,water,garden 或 ore)，不会被地下矿脉淹没
+  goto <x> <y> <z> [--range 3.5] [--sprint]   3D A* 避障寻路 (高草/花朵自动穿行，窄矿道优先轴向/阶梯步进，地下防截断)
+  equip <axe|pickaxe|shovel|sword|hand|query> 智能挑选背包最强可用工具并切到快捷栏
+  mine <x> <y> <z> [--no-auto-tool] [--pickup] 挖掘方块 (默认自动匹配最佳工具，严禁拿食物硬挖)
+  chop_tree [--max-logs 16] [--radius 24]     砍整棵树 (护地形禁挖泥土、自动用可回收脚手架够高处树干并拆除+捡掉落)
+  gather_wood --target 64 [...]               大批量砍树+螺旋扩圈+满批回箱存木
+  gather_block <filter> --target 16 [...]     通用批量采集 (如沙砾/黏土/矿石/菜园)
+  pickup [--radius 12] [--filter <query>]     主动捡起周边散落掉落物 (自动过滤水边低价值/大高差掉落并带超时保护)
+  station <crafting_table|furnace|chest|tinkers> [--open] 动态扫描最近工作站并可选走近打开
+  interact <x> <y> <z> [--sneak] [--side N]   右键交互/打开容器 (支持 GTNH 潜行扳手与 ModularUI 机器槽位识别)
+  place <x> <y> <z> <item> [--side 1]         切换物品并放置/右键方块
+  deposit [query] / withdraw <query>          箱子/机器存取 (兼容 ModularUI 1/2 isPlayerInventory，自动跳过幽灵槽)
+  craft <recipe_or_json> [--count N]          2x2/3x3 合成 (先用 recipe 查 NEI 获取精确 gridSpec，同木种匹配 + GT工具回收)
+  chat "<text_or_/cmd>"                       受控发送聊天或斜杠指令 (如 `/home`，限 <=100 字符且屏蔽高危管理指令)
+  eat [--target-food 18]                      避开毒食物，支持 Spice of Life 午餐袋与边际递减冷却进食
+  retreat [--home X Y Z] [--eat]              受击/危险时疾跑撤离并进食自保
+  attack [--entity-id ID] [--max-range 4.5]   切换武器攻击最近敌对生物或指定实体
+  gui_click <x> <y> [--normalized] [--key-code K] 通用 GUI 坐标点击或按键 (兼容非容器界面与 ModularUI)
+  triggers [--ack] / watch [--timeout 60]     读取或阻塞等待游戏内 `/ai <指令>` 唤醒触发
+  macro list|save|run|delete ...              沉淀、复用与执行已验证的组合技能宏
+  summarize [--milestone ...] [--next ...]    自动汇总当前坐标、设施与背包到 AGENT_MEMORY.md
+
+关键规则与注意事项:
+  1. 合成前必须先调用 `python skills_cli.py recipe <物品>` 查清 NEI 配方与 `gridSpec`，严禁在工作台盲猜试错。
+  2. `window_click` 的 `button` 在 `mode=2`（热键交换）时支持 `0..8`，`0..2` 用于左右中键。
+  3. GTNH 蒸汽/电力机器使用 ModularUI：仅在 `isPlayerInventory == false` 且 `isPhantom == false` 的槽位存取机器物料。
+  4. 地下或狭窄矿道移动由 Bridge 优先保留紧身 5x6x5 包络并使用 `yRadius=3` 防止截断。
+
+退出码 (Exit Codes):
+  0 = 成功 | 1 = 一般错误 | 2 = 受击/死亡急停(PLAYER_HURT) | 3 = 岩浆/深坑(HAZARD) | 4 = 卡死(STUCK) | 5 = Bridge 暂停(PAUSED) | 6 = 合成失败
+"""
+    if not topic:
+        return all_help.strip()
+    t = topic.strip().lower()
+    matched = [line for line in all_help.splitlines() if t in line.lower()]
+    if matched:
+        return "\n".join(matched)
+    return all_help.strip()
+# ---------------------------------------------------------------------------
+
 
 # ---------------------------------------------------------------------------
 # Point/segment distance (leaves in the line of sight)
@@ -2859,9 +4953,22 @@ def build_parser() -> Any:
     status.add_argument("--radius", type=int, default=16)
     status.add_argument("--json", action="store_true")
 
+    help_cmd = sub.add_parser("help", help="show offline control guide, commands, and exit codes")
+    help_cmd.add_argument("topic", nargs="?", default=None)
+
+    scan_cmd = sub.add_parser("scan", help="scan nearby blocks matching a filter (e.g. gravel,clay,water,garden)")
+    scan_cmd.add_argument("block_filter")
+    scan_cmd.add_argument("--radius", type=int, default=24)
+    scan_cmd.add_argument("--max-blocks", dest="max_blocks", type=int, default=128)
+    scan_cmd.add_argument("--json", action="store_true")
+
+    equip_cmd = sub.add_parser("equip", help="equip best tool (axe/pickaxe/shovel/sword/hand) or item")
+    equip_cmd.add_argument("query")
+    equip_cmd.add_argument("--json", action="store_true")
+
     shot = sub.add_parser(
         "screenshot",
-        help="capture the OpenGL framebuffer to ai-brain/runtime/latest_view.png (works unfocused/paused)",
+        help="capture the OpenGL framebuffer to a fresh PNG (plus latest_view.png)",
     )
     shot.add_argument("--output", dest="output_path", type=Path, default=None)
     shot.add_argument("--max-dimension", dest="max_dimension", type=int, default=1280)
@@ -2874,6 +4981,9 @@ def build_parser() -> Any:
     goto.add_argument("--range", dest="range_", type=float, default=3.5)
     goto.add_argument("--timeout", type=float, default=35.0)
     goto.add_argument("--auto-resume", dest="auto_resume", action="store_true")
+    goto_sprint = goto.add_mutually_exclusive_group()
+    goto_sprint.add_argument("--sprint", dest="sprint", action="store_const", const=True, default=None)
+    goto_sprint.add_argument("--no-sprint", dest="sprint", action="store_const", const=False)
     goto.add_argument("--json", action="store_true")
 
     chop = sub.add_parser("chop_tree", help="fell a whole tree and collect the drops")
@@ -2921,12 +5031,82 @@ def build_parser() -> Any:
     sub.add_parser("resume", help="set_paused(false)")
     sub.add_parser("pause", help="set_paused(true)")
 
-    mine = sub.add_parser("mine", help="mine one block")
+    mine = sub.add_parser("mine", help="mine one block (auto-equips matching tool by default)")
     mine.add_argument("x", type=int)
     mine.add_argument("y", type=int)
     mine.add_argument("z", type=int)
     mine.add_argument("--max-ticks", dest="max_ticks", type=int, default=200)
+    mine.add_argument("--no-auto-tool", dest="auto_tool", action="store_false", default=True)
+    mine.add_argument("--pickup", action="store_true")
     mine.add_argument("--json", action="store_true")
+
+    pickup_cmd = sub.add_parser("pickup", help="walk over and collect nearby ground drops")
+    pickup_cmd.add_argument("--radius", type=float, default=12.0)
+    pickup_cmd.add_argument("--filter", dest="item_filter", default=None)
+    pickup_cmd.add_argument("--json", action="store_true")
+
+    station_cmd = sub.add_parser(
+        "station",
+        help="dynamically locate (and optionally walk to & open) nearest crafting_table/furnace/chest/tinkers",
+    )
+    station_cmd.add_argument("kind", default="crafting_table")
+    station_cmd.add_argument("--open", dest="open_station", action="store_true")
+    station_cmd.add_argument("--radius", type=int, default=24)
+    station_cmd.add_argument("--json", action="store_true")
+
+    gather_blk = sub.add_parser("gather_block", help="gather matching blocks with auto-tool, pickup & spiral search")
+    gather_blk.add_argument("block_filter")
+    gather_blk.add_argument("--target", type=int, default=16)
+    gather_blk.add_argument("--radius", type=int, default=24)
+    gather_blk.add_argument("--max-search-radius", dest="max_search_radius", type=int, default=64)
+    gather_blk.add_argument("--chest", nargs=3, type=int, metavar=("X", "Y", "Z"), default=None)
+    gather_blk.add_argument("--allow-night", dest="allow_night", action="store_true")
+    gather_blk.add_argument("--json", action="store_true")
+
+    retreat_cmd = sub.add_parser("retreat", help="sprint away from hostiles or back home, optionally eat")
+    retreat_cmd.add_argument("--home", nargs=3, type=int, metavar=("X", "Y", "Z"), default=None)
+    retreat_cmd.add_argument("--no-eat", dest="eat_food", action="store_false", default=True)
+    retreat_cmd.add_argument("--target-food", dest="target_food", type=int, default=18)
+    retreat_cmd.add_argument("--json", action="store_true")
+
+    attack_cmd = sub.add_parser("attack", help="equip weapon and strike nearest hostile or target entity")
+    attack_cmd.add_argument("--entity-id", dest="entity_id", type=int, default=None)
+    attack_cmd.add_argument("--max-range", dest="max_range", type=float, default=4.5)
+    attack_cmd.add_argument("--no-weapon", dest="equip_weapon", action="store_false", default=True)
+    attack_cmd.add_argument("--json", action="store_true")
+
+    gui_cmd = sub.add_parser("gui_click", help="click coordinates or press key inside open GUI")
+    gui_cmd.add_argument("x", nargs="?", type=float, default=None)
+    gui_cmd.add_argument("y", nargs="?", type=float, default=None)
+    gui_cmd.add_argument("--normalized", action="store_true")
+    gui_cmd.add_argument("--button", type=int, default=0)
+    gui_cmd.add_argument("--key-code", dest="key_code", type=int, default=None)
+    gui_cmd.add_argument("--key-char", dest="key_char", default=None)
+    gui_cmd.add_argument("--json", action="store_true")
+
+    trig_cmd = sub.add_parser("triggers", help="read pending in-game /ai triggers")
+    trig_cmd.add_argument("--ack", action="store_true")
+    trig_cmd.add_argument("--json", action="store_true")
+
+    watch_cmd = sub.add_parser("watch", help="wait for next in-game /ai trigger")
+    watch_cmd.add_argument("--interval", type=float, default=1.0)
+    watch_cmd.add_argument("--timeout", type=float, default=60.0)
+    watch_cmd.add_argument("--no-ack", dest="ack", action="store_false", default=True)
+    watch_cmd.add_argument("--json", action="store_true")
+
+    macro_cmd = sub.add_parser("macro", help="manage & execute reusable verified skill macros")
+    macro_cmd.add_argument("macro_op", choices=("list", "save", "run", "delete"))
+    macro_cmd.add_argument("name", nargs="?", default=None)
+    macro_cmd.add_argument("--steps", default=None, help="JSON array of {command, args} steps")
+    macro_cmd.add_argument("--desc", default="")
+    macro_cmd.add_argument("--json", action="store_true")
+
+    sum_cmd = sub.add_parser("summarize", help="summarize current world/base/inventory into AGENT_MEMORY.md")
+    sum_cmd.add_argument("--milestone", default=None)
+    sum_cmd.add_argument("--note", default=None)
+    sum_cmd.add_argument("--next", dest="next_step", default=None)
+    sum_cmd.add_argument("--memory", dest="memory_path", type=Path, default=None)
+    sum_cmd.add_argument("--json", action="store_true")
 
     interact = sub.add_parser("interact", help="right-click one block")
     interact.add_argument("x", type=int)
@@ -2943,6 +5123,20 @@ def build_parser() -> Any:
     place.add_argument("item_query")
     place.add_argument("--side", type=int, default=1)
     place.add_argument("--json", action="store_true")
+
+    chat_cmd = sub.add_parser("chat", help="send a controlled chat line or slash command (e.g. /home)")
+    chat_cmd.add_argument("message")
+    chat_cmd.add_argument("--json", action="store_true")
+
+    recipe_cmd = sub.add_parser(
+        "recipe",
+        help="query NEI crafting/usage recipes (always check before crafting unfamiliar items)",
+    )
+    recipe_cmd.add_argument("query")
+    recipe_cmd.add_argument("--mode", choices=("crafting", "usage"), default="crafting")
+    recipe_cmd.add_argument("--handler", default=None)
+    recipe_cmd.add_argument("--limit", dest="max_recipes", type=int, default=8)
+    recipe_cmd.add_argument("--json", action="store_true")
     return parser
 
 
@@ -2961,9 +5155,25 @@ async def run_command(args: Any, skills: Skills) -> int:
     command = args.command
     as_json = bool(getattr(args, "json", False))
 
+    if command == "help":
+        print(render_help_text(getattr(args, "topic", None)))
+        return EXIT_OK
     if command == "status":
         payload = await skills.status(radius=args.radius, as_json=as_json)
         print(payload if isinstance(payload, str) else json.dumps(payload, indent=2, ensure_ascii=False))
+        return EXIT_OK
+    if command == "scan":
+        payload = await skills.scan(
+            args.block_filter,
+            radius=args.radius,
+            max_blocks=args.max_blocks,
+            as_json=as_json,
+        )
+        print(payload if isinstance(payload, str) else json.dumps(payload, indent=2, ensure_ascii=False))
+        return EXIT_OK
+    if command == "equip":
+        result = await skills.equip(args.query)
+        _print_result(result, as_json=as_json)
         return EXIT_OK
     if command == "screenshot":
         payload = await skills.screenshot(
@@ -2981,6 +5191,7 @@ async def run_command(args: Any, skills: Skills) -> int:
             range_=args.range_,
             timeout=args.timeout,
             auto_resume=args.auto_resume,
+            sprint=getattr(args, "sprint", None),
         )
         _print_result(result, as_json=as_json)
         return EXIT_OK
@@ -3035,7 +5246,122 @@ async def run_command(args: Any, skills: Skills) -> int:
         _print_result(result, as_json=True)
         return EXIT_OK
     if command == "mine":
-        result = await skills.mine(args.x, args.y, args.z, max_ticks=args.max_ticks)
+        result = await skills.mine(
+            args.x,
+            args.y,
+            args.z,
+            max_ticks=args.max_ticks,
+            auto_tool=bool(getattr(args, "auto_tool", True)),
+            pickup=bool(getattr(args, "pickup", False)),
+        )
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "pickup":
+        result = await skills.pickup(radius=args.radius, item_filter=args.item_filter)
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "station":
+        result = await skills.station(
+            args.kind, open_=bool(args.open_station), radius=int(args.radius)
+        )
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "chat":
+        result = await skills.chat(args.message)
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "recipe":
+        result = await skills.recipe(
+            args.query,
+            mode=args.mode,
+            handler=args.handler,
+            max_recipes=int(args.max_recipes),
+            as_json=as_json,
+        )
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "gather_block":
+        result = await skills.gather_block(
+            args.block_filter,
+            target=args.target,
+            radius=args.radius,
+            max_search_radius=args.max_search_radius,
+            chest_pos=args.chest,
+            allow_night=args.allow_night,
+        )
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "retreat":
+        result = await skills.retreat(
+            home=args.home,
+            eat_food=args.eat_food,
+            target_food=args.target_food,
+        )
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "attack":
+        result = await skills.attack(
+            entity_id=args.entity_id,
+            max_range=args.max_range,
+            equip_weapon=args.equip_weapon,
+        )
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "gui_click":
+        result = await skills.gui_click(
+            x=args.x,
+            y=args.y,
+            normalized=args.normalized,
+            button=args.button,
+            key_code=args.key_code,
+            key_char=args.key_char,
+        )
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "triggers":
+        result = await skills.triggers(ack=args.ack)
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "watch":
+        result = await skills.watch(interval=args.interval, timeout=args.timeout, ack=args.ack)
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "macro":
+        op = args.macro_op
+        if op == "list":
+            _print_result({"ok": True, "macros": load_macros()}, as_json=as_json)
+            return EXIT_OK
+        if not args.name:
+            raise SkillError("[ABORT: INVALID_MACRO] macro name is required")
+        if op == "save":
+            if not args.steps:
+                raise SkillError("[ABORT: INVALID_MACRO] --steps JSON array is required")
+            try:
+                parsed_steps = json.loads(args.steps)
+            except json.JSONDecodeError as exc:
+                raise SkillError(f"[ABORT: INVALID_MACRO] invalid --steps JSON: {exc}") from exc
+            if not isinstance(parsed_steps, list):
+                raise SkillError("[ABORT: INVALID_MACRO] --steps must be a JSON list")
+            saved_path = save_macro_entry(args.name, parsed_steps, description=args.desc)
+            _print_result({"ok": True, "saved": args.name, "path": str(saved_path)}, as_json=as_json)
+            return EXIT_OK
+        if op == "delete":
+            removed = delete_macro_entry(args.name)
+            _print_result({"ok": removed, "deleted": args.name}, as_json=as_json)
+            return EXIT_OK
+        registry = load_macros()
+        if args.name not in registry:
+            raise SkillError(f"[ABORT: MACRO_NOT_FOUND] unknown macro {args.name!r}")
+        result = await skills.run_macro_steps(registry[args.name].get("steps") or [])
+        _print_result({"macro": args.name, **result}, as_json=as_json)
+        return EXIT_OK
+    if command == "summarize":
+        result = await skills.summarize(
+            milestone=args.milestone,
+            note=args.note,
+            next_step=args.next_step,
+            memory_path=args.memory_path,
+        )
         _print_result(result, as_json=as_json)
         return EXIT_OK
     if command == "interact":
@@ -3067,7 +5393,7 @@ async def _run(args: Any) -> int:
             "Is the Minecraft client running with the gtnhaibridge mod loaded?"
         )
         return EXIT_ERROR
-    skills = Skills(client)
+    skills = Skills(client, food_cooldown_path=DEFAULT_FOOD_COOLDOWN_PATH)
     try:
         return await run_command(args, skills)
     finally:
@@ -3079,6 +5405,34 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "help":
+        print(render_help_text(getattr(args, "topic", None)))
+        return EXIT_OK
+    if args.command == "macro" and args.macro_op in ("list", "save", "delete"):
+        try:
+            if args.macro_op == "list":
+                _print_result({"ok": True, "macros": load_macros()}, as_json=bool(getattr(args, "json", False)))
+                return EXIT_OK
+            if not args.name:
+                raise SkillError("[ABORT: INVALID_MACRO] macro name is required")
+            if args.macro_op == "save":
+                if not args.steps:
+                    raise SkillError("[ABORT: INVALID_MACRO] --steps JSON array is required")
+                parsed_steps = json.loads(args.steps)
+                if not isinstance(parsed_steps, list):
+                    raise SkillError("[ABORT: INVALID_MACRO] --steps must be a JSON list")
+                saved_path = save_macro_entry(args.name, parsed_steps, description=args.desc)
+                _print_result({"ok": True, "saved": args.name, "path": str(saved_path)}, as_json=bool(getattr(args, "json", False)))
+                return EXIT_OK
+            removed = delete_macro_entry(args.name)
+            _print_result({"ok": removed, "deleted": args.name}, as_json=bool(getattr(args, "json", False)))
+            return EXIT_OK
+        except SkillError as exc:
+            print(str(exc))
+            return exc.exit_code
+        except json.JSONDecodeError as exc:
+            print(f"[ABORT: INVALID_MACRO] invalid --steps JSON: {exc}")
+            return EXIT_ERROR
     try:
         return asyncio.run(_run(args))
     except SkillError as exc:
@@ -3111,20 +5465,35 @@ __all__ = [
     "adapt_grid",
     "build_parser",
     "build_status_data",
+    "choose_best_tool",
     "day_phase",
+    "delete_macro_entry",
     "distance3",
     "ensure_runtime",
     "feet_y",
     "group_inventory",
     "is_log_block",
+    "is_low_value_drop",
+    "is_passable_block",
+    "is_pickaxe",
+    "is_protected_terrain",
     "is_safe_food",
+    "is_shovel",
+    "is_sword",
+    "is_tinkers_gui",
     "item_matches",
     "layout_for_open_gui",
+    "load_macros",
     "main",
     "missing_modules",
     "parse_recipe_spec",
+    "render_help_text",
     "render_status",
+    "required_tool_for_block",
     "run_command",
+    "save_macro_entry",
+    "tinkers_gui_kind",
+    "update_memory_markdown",
     "venv_python_path",
     "yaw_pitch_towards",
 ]

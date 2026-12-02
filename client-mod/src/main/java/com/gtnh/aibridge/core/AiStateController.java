@@ -1,9 +1,15 @@
 package com.gtnh.aibridge.core;
 
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.Iterator;
+import java.util.concurrent.atomic.AtomicLong;
+
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.lwjgl.input.Keyboard;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 
@@ -75,12 +81,17 @@ public final class AiStateController implements MainThreadTaskQueue.Context {
     private final WorldScanner worldScanner = new WorldScanner();
     private final InventoryScanner inventoryScanner = new InventoryScanner();
     private final QuestProgressScanner questScanner = new QuestProgressScanner();
+    private final NeiRecipeScanner neiRecipeScanner = new NeiRecipeScanner();
     private final MiningStateGuard miningGuard = new MiningStateGuard();
 
     private volatile boolean paused = true;
     private volatile PauseReason pauseReason = PauseReason.INITIAL_SAFE_DEFAULT;
     private volatile BridgeEventSink eventSink;
     private volatile ActionFactory actionFactory;
+
+    private static final int MAX_PENDING_TRIGGERS = 32;
+    private final Deque<JsonObject> pendingTriggers = new ArrayDeque<JsonObject>();
+    private final AtomicLong triggerSequence = new AtomicLong();
 
     private boolean registered;
     private boolean toggleKeyDown;
@@ -557,14 +568,23 @@ public final class AiStateController implements MainThreadTaskQueue.Context {
 
         if (inWorld) {
             int radius = WorldScanner.DEFAULT_RADIUS;
+            int yRadius = -1;
             int maxBlocks = WorldScanner.DEFAULT_MAX_BLOCKS;
             boolean onlyWood = false;
+            String blockFilter = null;
+            int oreQuota = WorldScanner.DEFAULT_ORE_QUOTA;
             if (params != null) {
                 radius = BridgeJson.getInt(params, "radius", radius);
+                yRadius = BridgeJson.getInt(params, "yRadius", radius);
                 maxBlocks = BridgeJson.getInt(params, "maxBlocks", maxBlocks);
                 onlyWood = BridgeJson.getBoolean(params, "onlyWood", false);
+                blockFilter = BridgeJson.getString(params, "blockFilter", null);
+                oreQuota = BridgeJson.getInt(params, "oreQuota", oreQuota);
             }
             radius = WorldScanner.clampRadius(radius);
+            if (yRadius <= 0) {
+                yRadius = radius;
+            }
             maxBlocks = WorldScanner.clampMaxBlocks(maxBlocks);
 
             EntityPlayer player = mc.thePlayer;
@@ -573,20 +593,119 @@ public final class AiStateController implements MainThreadTaskQueue.Context {
                 snapshot.add("player", playerInfo);
             }
             snapshot.add("crosshair", worldScanner.scanCrosshair(mc));
-            snapshot.add("nearbyBlocks", worldScanner.scanNearbyBlocks(mc, radius, maxBlocks, onlyWood));
+            WorldScanner.ScanReport report = worldScanner.scanNearbyBlocksReport(
+                    mc,
+                    radius,
+                    yRadius,
+                    maxBlocks,
+                    onlyWood,
+                    blockFilter,
+                    oreQuota);
+            snapshot.add("nearbyBlocks", report.blocks);
+            snapshot.addProperty("nearbyBlocksTruncated", report.truncated);
+            snapshot.addProperty("nearbyBlocksTotalFound", report.totalFound);
             snapshot.add("nearbyDrops", worldScanner.scanNearbyDrops(mc));
             snapshot.add("nearbyHostiles", worldScanner.scanNearbyHostiles(mc));
             snapshot.add("inventory", inventoryScanner.scanInventory(player));
         }
 
         snapshot.add("openGui", inventoryScanner.scanOpenGui(mc));
+        synchronized (pendingTriggers) {
+            snapshot.addProperty("pendingTriggerCount", pendingTriggers.size());
+            if (pendingTriggers.isEmpty()) {
+                snapshot.add("latestTrigger", JsonNull.INSTANCE);
+            } else {
+                snapshot.add("latestTrigger", BridgeJson.parseObject(pendingTriggers.peekLast().toString()));
+            }
+        }
         return snapshot;
+    }
+
+    /**
+     * Records an in-game {@code /ai <instruction>} wakeup trigger and broadcasts {@code IN_GAME_TRIGGER} (1.3.0).
+     *
+     * @param command trigger kind
+     * @param text player instruction text
+     * @return monotonic trigger id
+     */
+    public long recordInGameTrigger(String command, String text) {
+        long id = triggerSequence.incrementAndGet();
+        JsonObject trigger = BridgeJson.object();
+        trigger.addProperty("id", id);
+        trigger.addProperty("timestampMillis", System.currentTimeMillis());
+        trigger.addProperty("command", command == null ? "task" : command);
+        trigger.addProperty("text", text == null ? "" : text);
+        Minecraft mc = Minecraft.getMinecraft();
+        if (mc != null && mc.thePlayer != null) {
+            trigger.addProperty("dimension", mc.thePlayer.dimension);
+            JsonArray pos = BridgeJson.array();
+            pos.add(BridgeJson.primitive(mc.thePlayer.posX));
+            pos.add(BridgeJson.primitive(mc.thePlayer.posY));
+            pos.add(BridgeJson.primitive(mc.thePlayer.posZ));
+            trigger.add("pos", pos);
+        }
+        synchronized (pendingTriggers) {
+            while (pendingTriggers.size() >= MAX_PENDING_TRIGGERS) {
+                pendingTriggers.removeFirst();
+            }
+            pendingTriggers.addLast(trigger);
+        }
+        broadcast(BridgeJson.EVENT_IN_GAME_TRIGGER, text);
+        LOGGER.info("[GTNH-AI] queued in-game trigger #{}: {}", Long.valueOf(id), text);
+        return id;
+    }
+
+    /**
+     * @return current queued trigger count
+     */
+    public int getPendingTriggerCount() {
+        synchronized (pendingTriggers) {
+            return pendingTriggers.size();
+        }
+    }
+
+    @Override
+    public JsonObject getTriggersJson() {
+        JsonObject doc = BridgeJson.object();
+        JsonArray list = BridgeJson.array();
+        synchronized (pendingTriggers) {
+            for (JsonObject entry : pendingTriggers) {
+                list.add(BridgeJson.parseObject(entry.toString()));
+            }
+            doc.addProperty("count", pendingTriggers.size());
+        }
+        doc.add("triggers", list);
+        return doc;
+    }
+
+    @Override
+    public JsonObject ackTriggersJson(Long upToId) {
+        synchronized (pendingTriggers) {
+            if (upToId == null) {
+                pendingTriggers.clear();
+            } else {
+                long cap = upToId.longValue();
+                Iterator<JsonObject> iterator = pendingTriggers.iterator();
+                while (iterator.hasNext()) {
+                    JsonObject entry = iterator.next();
+                    if (BridgeJson.getLong(entry, "id", 0L) <= cap) {
+                        iterator.remove();
+                    }
+                }
+            }
+        }
+        return getTriggersJson();
     }
 
     @Override
     public JsonObject buildQuestProgress() {
         Minecraft mc = Minecraft.getMinecraft();
         return questScanner.scan(mc == null ? null : mc.thePlayer);
+    }
+
+    @Override
+    public JsonObject queryRecipes(JsonObject params) {
+        return neiRecipeScanner.query(params);
     }
 
     @Override

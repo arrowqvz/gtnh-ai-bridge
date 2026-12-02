@@ -44,6 +44,10 @@ ACTION_PARAM_EXAMPLES: dict[ActionName, dict[str, Any]] = {
     ActionName.OPEN_INVENTORY: {},
     ActionName.CLOSE_GUI: {},
     ActionName.SCREENSHOT: {"maxDimension": 1280},
+    ActionName.GUI_CLICK: {"x": 0.5, "y": 0.5, "normalized": True},
+    ActionName.ATTACK_ENTITY: {"maxRange": 4.0},
+    ActionName.QUEST_ACTION: {"op": "claim", "questId": "AAAAAAAAAAAAAAAAAAAAAA=="},
+    ActionName.SEND_CHAT: {"message": "/home"},
     ActionName.STOP_ALL: {},
 }
 
@@ -60,7 +64,7 @@ Available actions and their params:
 - mine_block: {"pos": [x, y, z], "maxTicks": 1-72000} (omit pos to mine the crosshair target)
 - interact_block: {"pos": [x, y, z], "side": 0-5} (omit pos to right-click the crosshair target)
 - use_item: {"ticks": 1-200}
-- window_click: {"slot": <container slotNumber>, "button": 0-2, "mode": 0-6}
+- window_click: {"slot": <container slotNumber>, "button": 0-8, "mode": 0-6}
 - window_click_batch: {"clicks": [{"slot": .., "button": ..}], "delayTicks": 0-20, "closeWhenDone": false}
 - open_inventory: {} (open the 2x2 player crafting inventory: 0 = output, 1..4 = grid, 9..35 = main inv, 36..44 = hotbar)
 - close_gui: {} 

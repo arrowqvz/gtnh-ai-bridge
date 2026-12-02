@@ -10,18 +10,21 @@
 | **端外技能层** | `ai-brain/` | Python 3.12 工具集，封装 `skills_cli.py`（A* 避障寻路、自动砍树、批量采集入库、工作台/GT 工具扣耐久合成、进食、截图）与 `quest_cli.py`（BetterQuesting 任务书解析与背包材料缺口对比）。 |
 | **协议与规范** | `protocol/` | 双端共享 JSON Schema（`protocol/schema.json`）、1.7.10 客户端约束契约（`protocol/ARCHITECTURE_CONTRACT.md`）与自主游玩协议（`PLAY_PROTOCOL.md`）。 |
 
-## 核心特性 (v1.2.0)
+## 核心特性 (v1.3.2)
 
 - **纯客户端透明运行**：不注册任何自定义网络通道（`C17PacketCustomPayload`），不向服务端发送非原版数据包。
 - **双相位后台挖掘修复**：通过 `ClientTickEvent` `Phase.START / END` 状态保护，彻底解决 1.7.10 后台失焦或未打开聊天栏时无法破坏方块的底层冲突。
 - **原生 OpenGL 后台截图**：直接读取游戏 `Framebuffer`，无需窗口置顶即可输出当前 3D 视野或 GT 机器 GUI 截图至 `ai-brain/runtime/latest_view.png`。
-- **复合游玩技能 & 任务书联动**：支持 `goto`、`chop_tree`、`gather_wood --target 64`、`deposit` / `withdraw`、`craft`（兼容 GT 锤子/锉刀扣耐久留存）、`eat`、`screenshot` 及 `quest_cli.py current`。
+- **NEI 配方查询与受控交互**：支持 `skills_cli.py recipe` 实时查询 NEI 合成/用途配方（支持暂停时只读查询）以及 `skills_cli.py chat` 受控发送 `/home` 等斜杠指令。
+- **GT ModularUI 1/2 深度适配**：精准区分 `isPlayerInventory` 玩家/机器槽位并自动过滤 `isPhantom` 幽灵配置槽，`window_click(mode=2)` 全面支持快捷栏 `button 0..8` 交换。
+- **地下防截断与 3D 智能寻路**：`WorldScanner` 支持 `yRadius` 与紧身近身包络优先保留；`goto` 支持 3D ±1 阶梯步进、窄矿道轴向脱困、水中上浮攀岸及高草/花朵穿行。
+- **复合技能、自动换工具与清晰分层**：控制底座（[skills_cli.py](skills_cli.py) / [SKILL.md](SKILL.md)）与任务书策略（[quest_cli.py](quest_cli.py)）解耦；内置工具智能匹配、近战/撤离自保、`/ai` 唤醒触发器与技能宏（`macro`），并支持 `skills_cli.py help` 离线自说明。
 - **硬件级安全护栏**：全局 `F8` 急停热键（GUI 内同样生效）；玩家死亡、切换维度、断线自动切入 `PAUSED` 并释放所有模拟按键。
 
 ## 快速开始
 
 ### 1. 安装客户端 Mod
-从 [Releases](../../releases) 下载重混淆产物 `gtnh-ai-bridge-client-1.2.0.jar`（**请勿使用 `-dev.jar`**），放入 GTNH 客户端的 `mods/` 目录后启动游戏。
+从 [Releases](../../releases) 下载重混淆产物 `gtnh-ai-bridge-client-1.3.2.jar`（**请勿使用 `-dev.jar`**，升级时请先删除旧版 JAR），放入 GTNH 客户端的 `mods/` 目录后启动游戏。
 
 > 游戏左上角显示 `[GTNH-AI] PAUSED (INITIAL_SAFE_DEFAULT) - Press F8` 即表示加载成功。
 
@@ -35,8 +38,14 @@ Copy-Item .env.example .env
 
 ### 3. 常用命令
 ```powershell
-# 查看玩家状态、血量饥饿、周围交互方块与背包汇总
+# 查看离线操控说明与规则
+python skills_cli.py help
+
+# 查看玩家状态、血量饥饿、周围交互方块、手持/副手与背包汇总
 python skills_cli.py status --radius 20
+
+# 查询 NEI 配方（合成前必先查 NEI 获取精确布局）
+python skills_cli.py recipe "chest"
 
 # 查看当前前置已解锁且未完成的主线任务与缺失材料
 python quest_cli.py current
@@ -52,6 +61,7 @@ python skills_cli.py screenshot
 python skills_cli.py goto 100 64 -200
 python skills_cli.py gather_wood --target 64
 python skills_cli.py craft planks --count 4
+python skills_cli.py chat "/home"
 python skills_cli.py eat
 ```
 

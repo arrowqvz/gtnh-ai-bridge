@@ -117,4 +117,26 @@ public class ScreenshotActionTest {
         assertEquals(640, decoded.getWidth());
         assertEquals(360, decoded.getHeight());
     }
+
+    @Test
+    public void captureMetadataTracksFrameSeqAndDuplicateSha256() {
+        FramebufferCapturer capturer = new FramebufferCapturer();
+        JsonObject first = new JsonObject();
+        capturer.recordCaptureMetadata("frame-a".getBytes(), first);
+        assertEquals(1L, first.get("frameSeq").getAsLong());
+        assertFalse(first.get("identicalToPrevious").getAsBoolean());
+        String shaA = first.get("sha256").getAsString();
+        assertEquals(64, shaA.length());
+
+        JsonObject second = new JsonObject();
+        capturer.recordCaptureMetadata("frame-a".getBytes(), second);
+        assertEquals(2L, second.get("frameSeq").getAsLong());
+        assertTrue(second.get("identicalToPrevious").getAsBoolean());
+        assertEquals(shaA, second.get("sha256").getAsString());
+
+        JsonObject third = new JsonObject();
+        capturer.recordCaptureMetadata("frame-b".getBytes(), third);
+        assertEquals(3L, third.get("frameSeq").getAsLong());
+        assertFalse(third.get("identicalToPrevious").getAsBoolean());
+    }
 }

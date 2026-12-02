@@ -68,6 +68,7 @@ class EventName(str, Enum):
     MANUAL_OVERRIDE_CHANGED = "MANUAL_OVERRIDE_CHANGED"
     SAFETY_AUTO_PAUSED = "SAFETY_AUTO_PAUSED"
     BRIDGE_HELLO = "BRIDGE_HELLO"
+    IN_GAME_TRIGGER = "IN_GAME_TRIGGER"
 
 
 class Command(str, Enum):
@@ -76,12 +77,15 @@ class Command(str, Enum):
     PING = "ping"
     GET_STATE = "get_state"
     GET_QUESTS = "get_quests"
+    GET_RECIPES = "get_recipes"
+    GET_TRIGGERS = "get_triggers"
+    ACK_TRIGGERS = "ack_triggers"
     SET_PAUSED = "set_paused"
     ACTION = "action"
 
 
 class ActionName(str, Enum):
-    """``messages.clientToServer.action`` — the atomic actions (1.1.0)."""
+    """``messages.clientToServer.action`` — the atomic actions (1.3.2)."""
 
     LOOK_AT = "look_at"
     MOVE_STEP = "move_step"
@@ -94,6 +98,10 @@ class ActionName(str, Enum):
     OPEN_INVENTORY = "open_inventory"
     CLOSE_GUI = "close_gui"
     SCREENSHOT = "screenshot"
+    GUI_CLICK = "gui_click"
+    ATTACK_ENTITY = "attack_entity"
+    QUEST_ACTION = "quest_action"
+    SEND_CHAT = "send_chat"
     STOP_ALL = "stop_all"
 
 
@@ -165,6 +173,15 @@ class ItemInfo(BridgeModel):
     has_nbt: bool = False
     is_food: bool = False
     food_heal: int | None = None
+    tool_classes: list[str] = Field(default_factory=list)
+    harvest_levels: dict[str, int] = Field(default_factory=dict)
+    tinkers_harvest_level: int | None = None
+    tinkers_tool_level: int | None = None
+    tinkers_tool_xp: int | None = None
+    tinkers_broken: bool = False
+    tinkers_modifiers: int | None = None
+    is_food_container: bool = False
+    lunchbag_contents: list[dict[str, Any]] = Field(default_factory=list)
 
     # -- durability helpers (GT5 ToolStats & vanilla) -------------------
 
@@ -235,6 +252,8 @@ class BlockInfo(BridgeModel):
     tier_name: str | None = None
     is_wood: bool = False
     solid: bool | None = None
+    harvest_tool: str | None = None
+    harvest_level: int | None = None
     sign_text: list[str] | None = None
 
     @property
@@ -267,6 +286,8 @@ class PlayerInfo(BridgeModel):
     saturation: float | None = None
     held_slot: int = Field(ge=0, le=8)
     on_ground: bool
+    in_water: bool = False
+    air: int | None = None
     is_dead: bool = False
     dimension: int
     hurt_time: int = 0
@@ -328,6 +349,8 @@ class ContainerSlot(BridgeModel):
     slot_number: int
     slot_index: int | None = None
     is_player_inventory: bool | None = None
+    is_phantom: bool = False
+    slot_group: str | None = None
     item: ItemInfo | None = None
 
 
@@ -418,6 +441,7 @@ class OpenGuiInfo(BridgeModel):
     window_id: int | None = None
     gui_class: str | None = None
     screen_class: str | None = None
+    gui_meta: dict[str, Any] | None = None
     container_slots: list[ContainerSlot] = Field(default_factory=list)
 
     @property
@@ -433,6 +457,9 @@ class InventoryInfo(BridgeModel):
     """``definitions.StateSnapshot.inventory``."""
 
     cursor_item: ItemInfo | None = None
+    held_item: ItemInfo | None = None
+    offhand_item: ItemInfo | None = None
+    armor: list[ItemInfo | None] = Field(default_factory=list)
     slots: list[ItemInfo] = Field(default_factory=list)
 
 
@@ -447,10 +474,14 @@ class StateSnapshot(BridgeModel):
     player: PlayerInfo | None = None
     crosshair: CrosshairInfo | None = None
     nearby_blocks: list[BlockInfo] = Field(default_factory=list)
+    nearby_blocks_truncated: bool = False
+    nearby_blocks_total_found: int | None = None
     nearby_drops: list[DropInfo] = Field(default_factory=list)
     nearby_hostiles: list[HostileInfo] = Field(default_factory=list)
     inventory: InventoryInfo | None = None
     open_gui: OpenGuiInfo | None = None
+    pending_trigger_count: int = 0
+    latest_trigger: dict[str, Any] | None = None
 
     # -- convenience accessors ------------------------------------------
 
@@ -672,6 +703,7 @@ class MoveStepParams(ActionParams):
     ticks: int = Field(default=10, ge=1, le=200)
     sprint: bool = False
     sneak: bool = False
+    jump: bool = False
 
     @model_validator(mode="after")
     def _require_direction(self) -> "MoveStepParams":
@@ -723,7 +755,7 @@ class WindowClickParams(ActionParams):
     action: ClassVar[ActionName] = ActionName.WINDOW_CLICK
 
     slot: int = Field(ge=0, le=200)
-    button: int = Field(default=0, ge=0, le=2)
+    button: int = Field(default=0, ge=0, le=8)
     mode: int = Field(default=0, ge=0, le=6)
     window_id: int | None = None
 
@@ -762,6 +794,66 @@ class ScreenshotParams(ActionParams):
     max_ticks: int = Field(default=60, ge=1, le=200)
 
 
+class GuiClickParams(ActionParams):
+    """Click pixel/normalized coordinates or press a key inside an open GUI (1.3.0)."""
+
+    action: ClassVar[ActionName] = ActionName.GUI_CLICK
+
+    x: float | None = None
+    y: float | None = None
+    normalized: bool = False
+    button: int = Field(default=0, ge=0, le=2)
+    key_code: int | None = None
+    key_char: str | None = None
+
+    @model_validator(mode="after")
+    def _require_coords_or_key(self) -> "GuiClickParams":
+        if self.key_code is None and (self.x is None or self.y is None):
+            raise ValueError("gui_click requires 'x' and 'y', or 'keyCode'")
+        if self.normalized and (self.x is not None and not (0.0 <= self.x <= 1.0)):
+            raise ValueError("normalized x must be within [0..1]")
+        if self.normalized and (self.y is not None and not (0.0 <= self.y <= 1.0)):
+            raise ValueError("normalized y must be within [0..1]")
+        return self
+
+
+class AttackEntityParams(ActionParams):
+    """Aim at and strike a nearby entity or crosshair target (1.3.0)."""
+
+    action: ClassVar[ActionName] = ActionName.ATTACK_ENTITY
+
+    entity_id: int | None = None
+    max_range: float = Field(default=4.5, ge=1.0, le=6.0)
+
+
+class QuestActionParams(ActionParams):
+    """Trigger BetterQuesting checkbox, claim or detect packet (1.3.0)."""
+
+    action: ClassVar[ActionName] = ActionName.QUEST_ACTION
+
+    op: Literal["checkbox", "claim", "detect"]
+    quest_id: str = Field(min_length=1)
+    task_index: int = Field(default=0, ge=0, le=64)
+
+
+class SendChatParams(ActionParams):
+    """Send a controlled chat line or slash command on the client thread (1.3.2)."""
+
+    action: ClassVar[ActionName] = ActionName.SEND_CHAT
+
+    message: str = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def _validate_message(self) -> "SendChatParams":
+        trimmed = self.message.strip()
+        if not trimmed:
+            raise ValueError("send_chat message must not be empty")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\u00a7" for ch in trimmed):
+            raise ValueError("send_chat message contains forbidden control or formatting character")
+        self.message = trimmed
+        return self
+
+
 class StopAllParams(ActionParams):
     """Cancel everything the bridge is currently doing."""
 
@@ -783,6 +875,10 @@ ACTION_PARAM_MODELS: dict[ActionName, type[ActionParams]] = {
     ActionName.OPEN_INVENTORY: OpenInventoryParams,
     ActionName.CLOSE_GUI: CloseGuiParams,
     ActionName.SCREENSHOT: ScreenshotParams,
+    ActionName.GUI_CLICK: GuiClickParams,
+    ActionName.ATTACK_ENTITY: AttackEntityParams,
+    ActionName.QUEST_ACTION: QuestActionParams,
+    ActionName.SEND_CHAT: SendChatParams,
     ActionName.STOP_ALL: StopAllParams,
 }
 
@@ -798,6 +894,10 @@ AnyActionParams: TypeAlias = (
     | OpenInventoryParams
     | CloseGuiParams
     | ScreenshotParams
+    | GuiClickParams
+    | AttackEntityParams
+    | QuestActionParams
+    | SendChatParams
     | StopAllParams
 )
 
@@ -897,6 +997,7 @@ __all__ = [
     "ActionName",
     "ActionParams",
     "AnyActionParams",
+    "AttackEntityParams",
     "BlockInfo",
     "BridgeError",
     "BridgeEvent",
@@ -911,6 +1012,7 @@ __all__ = [
     "DropInfo",
     "ErrorCode",
     "EventName",
+    "GuiClickParams",
     "HitType",
     "HostileInfo",
     "InteractBlockParams",
@@ -925,10 +1027,12 @@ __all__ = [
     "PauseReason",
     "PlayerInfo",
     "ProtocolError",
+    "QuestActionParams",
     "QuestInfo",
     "QuestProgress",
     "ScreenshotParams",
     "SelectHotbarParams",
+    "SendChatParams",
     "StateSnapshot",
     "StopAllParams",
     "UseItemParams",

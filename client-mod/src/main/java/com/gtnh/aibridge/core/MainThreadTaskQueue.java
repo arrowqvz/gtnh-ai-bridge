@@ -71,6 +71,12 @@ public final class MainThreadTaskQueue {
     public static final String CMD_GET_STATE = "get_state";
     /** {@code cmd} value for the read only BetterQuesting progress snapshot (1.1.0). */
     public static final String CMD_GET_QUESTS = "get_quests";
+    /** {@code cmd} value for the read only NEI recipe lookup (1.3.2). */
+    public static final String CMD_GET_RECIPES = "get_recipes";
+    /** {@code cmd} value to read queued in-game /ai triggers (1.3.0). */
+    public static final String CMD_GET_TRIGGERS = "get_triggers";
+    /** {@code cmd} value to acknowledge/clear in-game /ai triggers (1.3.0). */
+    public static final String CMD_ACK_TRIGGERS = "ack_triggers";
     /** {@code cmd} value to (de)activate the bridge. */
     public static final String CMD_SET_PAUSED = "set_paused";
     /** {@code cmd} value for every mutating action. */
@@ -169,6 +175,44 @@ public final class MainThreadTaskQueue {
             progress.addProperty("reason", "quest progress is not supported by this context");
             progress.add("quests", BridgeJson.array());
             return progress;
+        }
+
+        /**
+         * Queries NEI / crafting recipes on the client thread (1.3.2, read only and allowed while paused).
+         *
+         * @param params optional request {@code params} ({@code query}, {@code meta}, {@code mode}, {@code handler},
+         *        {@code maxRecipes})
+         * @return recipe lookup document, never {@code null}
+         */
+        default JsonObject queryRecipes(JsonObject params) {
+            JsonObject doc = BridgeJson.object();
+            doc.addProperty("available", false);
+            doc.addProperty("reason", "recipe lookup is not supported by this context");
+            doc.add("recipes", BridgeJson.array());
+            return doc;
+        }
+
+        /**
+         * Returns pending in-game {@code /ai} triggers (1.3.0).
+         *
+         * @return triggers document, never {@code null}
+         */
+        default JsonObject getTriggersJson() {
+            JsonObject doc = BridgeJson.object();
+            doc.addProperty("count", 0);
+            doc.add("triggers", BridgeJson.array());
+            return doc;
+        }
+
+        /**
+         * Acknowledges/clears queued in-game {@code /ai} triggers up to {@code upToId} (or all when {@code null})
+         * (1.3.0).
+         *
+         * @param upToId optional trigger id upper bound
+         * @return updated triggers document, never {@code null}
+         */
+        default JsonObject ackTriggersJson(Long upToId) {
+            return getTriggersJson();
         }
 
         /**
@@ -446,6 +490,12 @@ public final class MainThreadTaskQueue {
             handleGetState(request, reqId, tick, BridgeJson.getObject(payload, "params"));
         } else if (CMD_GET_QUESTS.equals(command)) {
             handleGetQuests(request, reqId, tick);
+        } else if (CMD_GET_RECIPES.equals(command)) {
+            handleGetRecipes(request, reqId, tick, BridgeJson.getObject(payload, "params"));
+        } else if (CMD_GET_TRIGGERS.equals(command)) {
+            handleGetTriggers(request, reqId, tick, BridgeJson.getObject(payload, "params"));
+        } else if (CMD_ACK_TRIGGERS.equals(command)) {
+            handleAckTriggers(request, reqId, tick, BridgeJson.getObject(payload, "params"));
         } else if (CMD_SET_PAUSED.equals(command)) {
             handleSetPaused(request, reqId, payload);
         } else if (CMD_ACTION.equals(command)) {
@@ -529,6 +579,64 @@ public final class MainThreadTaskQueue {
         data.addProperty("tick", tick);
         data.addProperty("paused", context.isPaused());
         data.addProperty("pauseReason", context.getPauseReason().name());
+        response.add("data", data);
+        request.complete(response);
+    }
+
+    private void handleGetRecipes(Request request, String reqId, long tick, JsonObject params) {
+        JsonObject response = BridgeJson.response(reqId, true, context.isPaused(), context.getPauseReason());
+        JsonObject data;
+        try {
+            data = context.queryRecipes(params == null ? BridgeJson.object() : params);
+        } catch (Throwable throwable) {
+            request.complete(
+                    BridgeJson.errorResponse(
+                            reqId,
+                            context.isPaused(),
+                            context.getPauseReason(),
+                            ERROR_EXECUTION_ERROR,
+                            "failed to query recipes: " + throwable));
+            return;
+        }
+        if (data == null) {
+            data = BridgeJson.object();
+            data.addProperty("available", false);
+            data.add("recipes", BridgeJson.array());
+        }
+        data.addProperty("tick", tick);
+        data.addProperty("paused", context.isPaused());
+        data.addProperty("pauseReason", context.getPauseReason().name());
+        response.add("data", data);
+        request.complete(response);
+    }
+
+    private void handleGetTriggers(Request request, String reqId, long tick, JsonObject params) {
+        boolean ack = BridgeJson.getBoolean(params, "ack", false);
+        JsonObject response = BridgeJson.response(reqId, true, context.isPaused(), context.getPauseReason());
+        JsonObject data = ack ? context.ackTriggersJson(null) : context.getTriggersJson();
+        if (data == null) {
+            data = BridgeJson.object();
+            data.addProperty("count", 0);
+            data.add("triggers", BridgeJson.array());
+        }
+        data.addProperty("tick", tick);
+        response.add("data", data);
+        request.complete(response);
+    }
+
+    private void handleAckTriggers(Request request, String reqId, long tick, JsonObject params) {
+        Long upToId = null;
+        if (params != null && params.has("upToId") && !params.get("upToId").isJsonNull()) {
+            upToId = Long.valueOf(BridgeJson.getLong(params, "upToId", 0L));
+        }
+        JsonObject response = BridgeJson.response(reqId, true, context.isPaused(), context.getPauseReason());
+        JsonObject data = context.ackTriggersJson(upToId);
+        if (data == null) {
+            data = BridgeJson.object();
+            data.addProperty("count", 0);
+            data.add("triggers", BridgeJson.array());
+        }
+        data.addProperty("tick", tick);
         response.add("data", data);
         request.complete(response);
     }

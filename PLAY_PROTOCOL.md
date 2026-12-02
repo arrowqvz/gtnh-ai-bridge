@@ -1,20 +1,26 @@
-# GTNH 跨对话自主游玩标准协议 (`PLAY_PROTOCOL.md`)
+# GTNH 跨对话自主游玩与任务书扩展协议 (`PLAY_PROTOCOL.md`)
 
-欢迎接手《Minecraft 1.7.10 GTNH 2.9.2》自主游玩会话！在当前架构中，**你（Antigravity Agent — Neon / Argon）就是唯一的决策大脑**。
+> **架构分层约定 (v1.3.0)**：
+> - **底层控制底座**（`client-mod/` + `skills_cli.py` + `SKILL.md`）只负责可靠的感知、寻路、工具匹配、方块/实体/容器/GUI 交互、截图与安全护卫；
+> - **上层任务书策略**（本协议 + `quest_cli.py`）作为独立上层扩展组合调用底座技能来推进 GTNH 2.9.2 任务线。
+
+欢迎接手《Minecraft 1.7.10 GTNH 2.9.2》自主游玩会话！在当前架构中，**你（Antigravity Agent）就是唯一的决策大脑**。
 
 ### 核心准则（严禁违反）
-1. **零外部付费 API 轮询 & 严禁调用 `dsh`**：**不要**调用 `ai-brain/main.py --goal`，也**绝不要**调用 `dsh`。你直接通过本地终端运行工作区根目录下的 `python skills_cli.py ...` 与 `python quest_cli.py ...` 感知世界并执行复合技能。
-2. **优先使用复合技能与批量循环，避免碎步微操**：移动用 `goto`、单棵树用 `chop_tree`、**大批量攒木头（如 1 组 64 个）直接用 `gather_wood --target 64`**、箱子存取用 `deposit` / `withdraw`、合成用 `craft`、回饥饿用 `eat`。
-3. **遇到未知 GUI 或卡死立即调用原生截图进行视觉诊断**：
-   - 当打开了未知的 **GT 蒸汽/电力机器（ModularUI）界面**、不确定槽位/按钮布局、寻路反复受阻或需要肉眼确认周围环境时，直接执行：
+1. **零外部付费 API 轮询 & 严禁调用 `dsh`**：**不要**调用 `ai-brain/main.py --goal`，也**绝不要**调用 `dsh`。你直接通过本地终端运行工作区根目录下的 `python skills_cli.py ...`（操控）与 `python quest_cli.py ...`（可选任务书策略）感知世界并执行技能。先看 `python skills_cli.py help` 或 [SKILL.md](SKILL.md)。
+2. **优先使用复合技能、自动匹配工具与护地形**：
+   - 移动用 `goto`（长距离会自动按需疾跑）、单棵树用 `chop_tree`（严禁挖出地坑，高处树干会自动安全搭拆可回收脚手架）、批量攒木头用 `gather_wood --target 64`、沙砾/黏土/菜园用 `scan` + `gather_block`、掉落物用 `pickup`、箱子存取用 `deposit`/`withdraw`、合成用 `craft`（已内置同木种优先匹配）、回饥饿用 `eat`、危险撤离用 `retreat`、任务勾选/领奖用 `quest_cli.py check`/`claim`。
+   - **严禁拿着食物或错位工具硬挖**：`mine` 默认自动切换匹配工具（或切回空手）；手动切换用 `python skills_cli.py equip <axe|pickaxe|shovel|sword|hand>`。
+3. **遇到未知 GUI 或卡死立即调用原生新鲜截图进行视觉诊断**：
+   - 当打开了未知的 **GT 蒸汽/电力机器（ModularUI）界面**、不确定槽位/按钮布局、寻路受阻或需要肉眼确认周围环境时，执行：
      ```powershell
      python skills_cli.py screenshot
      ```
-   - 该命令基于客户端 OpenGL Framebuffer 原生截取（**无需游戏窗口置顶，后台运行或 `PAUSED` 状态下均可正常截图**），固定输出压缩后的 PNG 到 `ai-brain/runtime/latest_view.png`。随后立即调用 `read_file` 工具直接读取 `ai-brain/runtime/latest_view.png` 进行多模态视觉分析！
+   - 该命令基于客户端 OpenGL Framebuffer 强制等待新渲染帧并 `glFinish()` 抓帧（**无需游戏窗口置顶，后台运行或 `PAUSED` 状态下均可正常截图**），每次落盘到独立路径 `ai-brain/runtime/shots/view_<timestamp>_<seq>.png`（同时刷新 `ai-brain/runtime/latest_view.png`）并输出 `frameSeq` 与 `sha256`。请直接用 `read_file` 读取返回的**最新唯一 `view_*.png` 文件路径**，避免客户端/模型误用旧图缓存！
 4. **绝对服从安全护栏**：
    - 若技能返回退出码 **`5`** 且 `pauseReason == USER_HOTKEY_F8`：代表玩家按下了 `F8` 人工接管，**立即停止一切写操作**并询问玩家指示（只读 `status` / `screenshot` 仍可安全查看）。
-   - 若技能返回退出码 **`2`**（`PLAYER_HURT` 受击掉血）：立即跑 `python skills_cli.py status` 查看敌情与血量，优先 `goto` 撤回基地安全屋并 `eat`，严禁顶着怪物硬挖。
-   - 当 `status` 提示 `DUSK WARNING` 或 `PITCH-BLACK NIGHT DANGER`（GTNH 伸手不见五指黑夜）：立即停止野外探索，回安全屋闭门照明，转为室内合成与整理。
+   - 若技能返回退出码 **`2`**（`PLAYER_HURT` 受击掉血）：立即跑 `python skills_cli.py retreat` 撤离并进食，再 `status` 查看敌情与血量，严禁顶着怪物硬挖。
+   - 当 `status` 提示 `DUSK WARNING` 或 `PITCH-BLACK NIGHT DANGER`：立即停止野外探索，回安全屋闭门照明，转为室内合成与整理。
 
 ---
 
@@ -44,16 +50,28 @@ python quest_cli.py current
   - 存入箱子：`python skills_cli.py deposit log --chest <x> <y> <z> --keep 0`
   - 从箱子取出：`python skills_cli.py withdraw minecraft:cobblestone --count 16 --chest <x> <y> <z>`
 - **原生后台截图与视觉识别**：
-  - `python skills_cli.py screenshot` -> 调用 `read_file` 读取 `ai-brain/runtime/latest_view.png`
+  - `python skills_cli.py screenshot` -> 调用 `read_file` 读取输出的 `ai-brain/runtime/shots/view_*.png`
+- **专项方块扫描（不受地下矿脉淹没影响）**：
+  - `python skills_cli.py scan gravel,clay,water,garden --radius 24`
+  - `python skills_cli.py gather_block gravel --target 16`
+- **任务书 Checkbox 勾选与领奖（独立上层扩展）**：
+  - `python quest_cli.py check <quest_id>` / `python quest_cli.py claim <quest_id>`
+- **游戏内 `/ai` 触发、宏沉淀与自动总结**：
+  - 游戏内输入 `/ai <任务指令>` 后在终端运行 `python skills_cli.py triggers --ack` 或 `watch`
+  - 验证通过的多步流程用 `python skills_cli.py macro save <name> --steps "[...]"` 沉淀
+  - 交接或里程碑完成时运行 `python skills_cli.py summarize --milestone "..." --next "..."` 自动刷新 `AGENT_MEMORY.md`
 - **定点移动（内置局部 A* 绕水/绕墙避障）**：`python skills_cli.py goto <x> <y> <z> --range 3.5`
 - **定点挖掘 / 交互 / 放置**（v1.2.0 已根治不打开聊天栏无法挖方块的底层冲突）：
   - `python skills_cli.py mine <x> <y> <z>`
   - `python skills_cli.py interact <x> <y> <z>`（潜行右键加 `--sneak`）
   - `python skills_cli.py place <x> <y> <z> <物品名> --side 1`
-- **2×2 随身合成 / 3×3 工作台及 GTNH 工具扣耐久合成**：
-  - 预设配方：`python skills_cli.py craft planks --count 4`、`craft crafting_table`、`craft sticks`、`craft flint`
-  - 自定义槽位配方（自动回收合成格内扣耐久的 GT 铁锤/锉刀）：
-    `python skills_cli.py craft "{\"grid\": {\"1\": \"Hammer\", \"2\": \"minecraft:iron_ingot\", \"5\": \"minecraft:iron_ingot\"}, \"station\": \"table\"}"`
+   - **2×2 随身合成 / 3×3 工作台及 GTNH 工具扣耐久合成（必须先查 NEI）**：
+     - **严禁盲猜试错**：在工作台或机器合成任何不确定的 GTNH 配方前，必须先执行：
+       `python skills_cli.py recipe "<物品名或ID>"`（支持 `--mode usage` 与 `--handler <过滤器>`），直接获取 `gridSpec` 与前置材料；
+     - 预设配方：`python skills_cli.py craft planks --count 4`、`craft crafting_table`、`craft sticks`、`craft flint`
+     - 自定义槽位配方（自动回收合成格内扣耐久的 GT 铁锤/锉刀）：
+       `python skills_cli.py craft "{\"grid\": {\"1\": \"Hammer\", \"2\": \"minecraft:iron_ingot\", \"5\": \"minecraft:iron_ingot\"}, \"station\": \"table\"}"`
+- **受控聊天与回城指令**：`python skills_cli.py chat "/home"`（或短聊天消息；受长度、字符与高危命令护栏限制）。
 - **恢复饥饿值**：当 `food <= 14` 时及时运行 `python skills_cli.py eat --target-food 18`。
 
 #### Step 4：结果核验与坐标沉淀
