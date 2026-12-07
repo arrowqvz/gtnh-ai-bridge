@@ -234,6 +234,18 @@ class BridgeClient:
         return f"{self.http_url}/recipes"
 
     @property
+    def intro_url(self) -> str:
+        return f"{self.http_url}/intro"
+
+    @property
+    def chat_url(self) -> str:
+        return f"{self.http_url}/chat"
+
+    @property
+    def wakewords_url(self) -> str:
+        return f"{self.http_url}/wakewords"
+
+    @property
     def screenshot_url(self) -> str:
         return f"{self.http_url}/screenshot"
 
@@ -585,6 +597,59 @@ class BridgeClient:
         if handler:
             params["handler"] = str(handler)
         response = await self.request(Command.GET_RECIPES, params=params, timeout=timeout)
+        response.require_ok()
+        self._apply_state(response.paused, response.pause_reason, None)
+        return response.data or {}
+
+    async def get_intro(self, *, timeout: float | None = None) -> dict[str, Any]:
+        """``get_intro`` (1.4.0) — built-in self-describing Intro document (works while paused)."""
+
+        response = await self.request(Command.GET_INTRO, timeout=timeout)
+        response.require_ok()
+        self._apply_state(response.paused, response.pause_reason, None)
+        return response.data or {}
+
+    async def get_chat(
+        self,
+        *,
+        since_id: int | None = None,
+        limit: int = 30,
+        wakewords_only: bool = False,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """``get_chat`` (1.4.0) — poll recent received client chat messages (works while paused)."""
+
+        params: dict[str, Any] = {"limit": int(limit)}
+        if since_id is not None:
+            params["sinceId"] = int(since_id)
+        if wakewords_only:
+            params["wakewordsOnly"] = True
+        response = await self.request(Command.GET_CHAT, params=params, timeout=timeout)
+        response.require_ok()
+        self._apply_state(response.paused, response.pause_reason, None)
+        return response.data or {}
+
+    async def get_wakewords(self, *, timeout: float | None = None) -> dict[str, Any]:
+        """``get_wakewords`` (1.4.0) — list configured client wakewords (works while paused)."""
+
+        response = await self.request(Command.GET_WAKEWORDS, timeout=timeout)
+        response.require_ok()
+        self._apply_state(response.paused, response.pause_reason, None)
+        return response.data or {}
+
+    async def manage_wakewords(
+        self,
+        op: str,
+        word: str | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """``manage_wakewords`` (1.4.0) — add, remove, or list client wakewords (works while paused)."""
+
+        params: dict[str, Any] = {"op": str(op)}
+        if word is not None:
+            params["word"] = str(word)
+        response = await self.request(Command.MANAGE_WAKEWORDS, params=params, timeout=timeout)
         response.require_ok()
         self._apply_state(response.paused, response.pause_reason, None)
         return response.data or {}

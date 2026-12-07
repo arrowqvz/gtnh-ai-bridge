@@ -629,4 +629,51 @@ final class FakeActionHost implements ActionHost {
         out.addProperty("clientHandled", false);
         return out;
     }
+
+    public boolean allowFlying = true;
+    public boolean isFlying = false;
+    public String lastOcText;
+    public boolean lastOcEnter;
+    public boolean lastOcCtrlC;
+    public Integer lastOcKeyCode;
+    public JsonObject ocScreenSnapshot;
+
+    @Override
+    public JsonObject setFlight(boolean flying) {
+        if (flying && !allowFlying) {
+            throw com.gtnh.aibridge.core.ActionFailureException.executionError("cannot fly");
+        }
+        boolean was = this.isFlying;
+        this.isFlying = flying;
+        calls.add("setFlight(" + flying + ")");
+        JsonObject out = new JsonObject();
+        out.addProperty("allowFlying", allowFlying);
+        out.addProperty("wasFlying", was);
+        out.addProperty("isFlying", this.isFlying);
+        out.addProperty("onGround", !this.isFlying);
+        return out;
+    }
+
+    @Override
+    public JsonObject ocInput(String text, boolean enter, boolean ctrlC, Integer keyCode) {
+        this.lastOcText = text;
+        this.lastOcEnter = enter;
+        this.lastOcCtrlC = ctrlC;
+        this.lastOcKeyCode = keyCode;
+        calls.add("ocInput(" + text + "," + enter + "," + ctrlC + "," + keyCode + ")");
+        JsonObject out = new JsonObject();
+        out.addProperty("sent", true);
+        out.addProperty("usedOcBuffer", true);
+        if (text != null) {
+            out.addProperty("text", text);
+        }
+        out.addProperty("enter", enter);
+        out.addProperty("ctrlC", ctrlC);
+        return out;
+    }
+
+    @Override
+    public JsonObject readOcScreen() {
+        return ocScreenSnapshot;
+    }
 }

@@ -45,6 +45,13 @@ public final class PlayerStateScanner {
         info.addProperty("onGround", player.onGround);
         info.addProperty("inWater", player.isInWater());
         info.addProperty("air", player.getAir());
+        boolean allowFlying = player.capabilities != null && player.capabilities.allowFlying;
+        boolean isFlying = player.capabilities != null && player.capabilities.isFlying;
+        info.addProperty("allowFlying", allowFlying);
+        info.addProperty("isFlying", isFlying);
+        if (player.capabilities != null) {
+            info.addProperty("flySpeed", player.capabilities.getFlySpeed());
+        }
         info.addProperty("isDead", player.isDead);
         info.addProperty("dimension", player.dimension);
         // 1.1.0: damage feedback + day/night cycle, used by the planner to avoid acting while being hit and to time

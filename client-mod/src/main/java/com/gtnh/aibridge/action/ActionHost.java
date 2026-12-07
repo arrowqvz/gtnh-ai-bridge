@@ -407,4 +407,38 @@ public interface ActionHost {
         throw com.gtnh.aibridge.core.ActionFailureException
                 .executionError("send_chat is not supported by this host");
     }
+
+    /**
+     * Toggles player flight via vanilla {@code PlayerCapabilities.isFlying} and {@code sendPlayerAbilities()} (1.4.0).
+     *
+     * @param flying {@code true} to fly, {@code false} to land
+     * @return flight status metadata payload
+     */
+    default JsonObject setFlight(boolean flying) {
+        throw com.gtnh.aibridge.core.ActionFailureException
+                .executionError("set_flight is not supported by this host");
+    }
+
+    /**
+     * Sends text, Enter, Ctrl+C, or a key code to an open OpenComputers Screen (or generic text GUI fallback) (1.4.0).
+     *
+     * @param text optional text to paste/type
+     * @param enter whether to send Enter
+     * @param ctrlC whether to send Ctrl+C interrupt
+     * @param keyCode optional extra LWJGL key code
+     * @return dispatch metadata payload
+     */
+    default JsonObject ocInput(String text, boolean enter, boolean ctrlC, Integer keyCode) {
+        throw com.gtnh.aibridge.core.ActionFailureException
+                .executionError("oc_input is not supported by this host");
+    }
+
+    /**
+     * Reads the current OpenComputers Screen text buffer / Case state if an OC GUI is open (1.4.0).
+     *
+     * @return OC inspection JSON or {@code null} when no OC GUI is open
+     */
+    default JsonObject readOcScreen() {
+        return null;
+    }
 }

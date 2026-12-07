@@ -86,6 +86,12 @@ public final class WsProtocolHandler extends SimpleChannelInboundHandler<Object>
     public static final String QUESTS_PATH = "/quests";
     /** NEI recipe lookup endpoint path (1.3.2). */
     public static final String RECIPES_PATH = "/recipes";
+    /** Self-describing structured Intro document endpoint path (1.4.0). */
+    public static final String INTRO_PATH = "/intro";
+    /** Client chat history ring buffer endpoint path (1.4.0). */
+    public static final String CHAT_PATH = "/chat";
+    /** Configured client wakewords endpoint path (1.4.0). */
+    public static final String WAKEWORDS_PATH = "/wakewords";
     /** Screenshot capture endpoint path (1.2.0). */
     public static final String SCREENSHOT_PATH = "/screenshot";
     /** Pending in-game /ai triggers endpoint path (1.3.0). */
@@ -193,6 +199,18 @@ public final class WsProtocolHandler extends SimpleChannelInboundHandler<Object>
             handleRecipes(ctx, decoder);
             return;
         }
+        if (INTRO_PATH.equals(path)) {
+            handleIntro(ctx, decoder);
+            return;
+        }
+        if (CHAT_PATH.equals(path)) {
+            handleChat(ctx, decoder);
+            return;
+        }
+        if (WAKEWORDS_PATH.equals(path)) {
+            handleWakewords(ctx);
+            return;
+        }
         if (SCREENSHOT_PATH.equals(path)) {
             handleScreenshot(ctx, decoder);
             return;
@@ -267,6 +285,9 @@ public final class WsProtocolHandler extends SimpleChannelInboundHandler<Object>
         transport.addProperty("stateHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + STATE_PATH);
         transport.addProperty("questsHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + QUESTS_PATH);
         transport.addProperty("recipesHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + RECIPES_PATH);
+        transport.addProperty("introHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + INTRO_PATH);
+        transport.addProperty("chatHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + CHAT_PATH);
+        transport.addProperty("wakewordsHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + WAKEWORDS_PATH);
         transport.addProperty("screenshotHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + SCREENSHOT_PATH);
         transport.addProperty("triggersHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + TRIGGERS_PATH);
         transport.addProperty("helpHttp", "GET http://" + LocalNettyServer.HOST + ":" + port + HELP_PATH);
@@ -369,6 +390,97 @@ public final class WsProtocolHandler extends SimpleChannelInboundHandler<Object>
         });
     }
 
+    private void handleIntro(final ChannelHandlerContext ctx, final QueryStringDecoder decoder) {
+        final String format = firstQueryParam(decoder, "format");
+        runOnDispatchThread(new Runnable() {
+
+            @Override
+            public void run() {
+                JsonObject response = executeRequest(buildRequest("http-intro", MainThreadTaskQueue.CMD_GET_INTRO));
+                JsonObject data = BridgeJson.getObject(response, "data");
+                if (data == null) {
+                    sendJson(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE, response);
+                    return;
+                }
+                if ("text".equalsIgnoreCase(format) || "markdown".equalsIgnoreCase(format)
+                        || "md".equalsIgnoreCase(format)) {
+                    java.util.List<String> words = new java.util.ArrayList<String>();
+                    if (data.has("wakewords") && data.get("wakewords").isJsonArray()) {
+                        com.google.gson.JsonArray arr = data.getAsJsonArray("wakewords");
+                        for (int i = 0; i < arr.size(); i++) {
+                            if (arr.get(i).isJsonPrimitive()) {
+                                words.add(arr.get(i).getAsString());
+                            }
+                        }
+                    }
+                    sendText(ctx, HttpResponseStatus.OK,
+                            com.gtnh.aibridge.core.BridgeIntroDocument.buildIntroMarkdown(port, words),
+                            "text/markdown; charset=UTF-8");
+                    return;
+                }
+                sendJson(ctx, HttpResponseStatus.OK, data);
+            }
+        });
+    }
+
+    private void handleChat(final ChannelHandlerContext ctx, final QueryStringDecoder decoder) {
+        final String rawSinceId = firstQueryParam(decoder, "sinceId");
+        final String rawLimit = firstQueryParam(decoder, "limit");
+        final boolean wakewordsOnly = "true".equalsIgnoreCase(firstQueryParam(decoder, "wakewordsOnly"));
+        runOnDispatchThread(new Runnable() {
+
+            @Override
+            public void run() {
+                JsonObject req = buildRequest("http-chat", MainThreadTaskQueue.CMD_GET_CHAT);
+                JsonObject params = BridgeJson.object();
+                if (rawSinceId != null && !rawSinceId.isEmpty()) {
+                    try {
+                        params.addProperty("sinceId", Long.parseLong(rawSinceId));
+                    } catch (NumberFormatException ignored) {
+                        // ignore invalid integer
+                    }
+                }
+                if (rawLimit != null && !rawLimit.isEmpty()) {
+                    try {
+                        params.addProperty("limit", Integer.parseInt(rawLimit));
+                    } catch (NumberFormatException ignored) {
+                        // ignore invalid integer
+                    }
+                }
+                if (wakewordsOnly) {
+                    params.addProperty("wakewordsOnly", true);
+                }
+                if (params.entrySet().size() > 0) {
+                    req.add("params", params);
+                }
+                JsonObject response = executeRequest(req);
+                JsonObject data = BridgeJson.getObject(response, "data");
+                if (data != null) {
+                    sendJson(ctx, HttpResponseStatus.OK, data);
+                } else {
+                    sendJson(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE, response);
+                }
+            }
+        });
+    }
+
+    private void handleWakewords(final ChannelHandlerContext ctx) {
+        runOnDispatchThread(new Runnable() {
+
+            @Override
+            public void run() {
+                JsonObject response = executeRequest(
+                        buildRequest("http-wakewords", MainThreadTaskQueue.CMD_GET_WAKEWORDS));
+                JsonObject data = BridgeJson.getObject(response, "data");
+                if (data != null) {
+                    sendJson(ctx, HttpResponseStatus.OK, data);
+                } else {
+                    sendJson(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE, response);
+                }
+            }
+        });
+    }
+
     private void handleScreenshot(final ChannelHandlerContext ctx, final QueryStringDecoder decoder) {
         final String outputPath = firstQueryParam(decoder, "outputPath");
         final String rawMaxDim = firstQueryParam(decoder, "maxDimension");
@@ -442,17 +554,20 @@ public final class WsProtocolHandler extends SimpleChannelInboundHandler<Object>
         commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_GET_STATE));
         commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_GET_QUESTS));
         commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_GET_RECIPES));
+        commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_GET_INTRO));
+        commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_GET_CHAT));
+        commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_GET_WAKEWORDS));
+        commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_MANAGE_WAKEWORDS));
         commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_GET_TRIGGERS));
         commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_ACK_TRIGGERS));
         commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_SET_PAUSED));
         commands.add(BridgeJson.primitive(MainThreadTaskQueue.CMD_ACTION));
         body.add("commands", commands);
         com.google.gson.JsonArray inGame = BridgeJson.array();
-        inGame.add(BridgeJson.primitive("/ai status"));
-        inGame.add(BridgeJson.primitive("/ai pause"));
-        inGame.add(BridgeJson.primitive("/ai resume"));
-        inGame.add(BridgeJson.primitive("/ai help"));
-        inGame.add(BridgeJson.primitive("/ai <task instruction>"));
+        inGame.add(BridgeJson.primitive("/gtnhai intro"));
+        inGame.add(BridgeJson.primitive("/gtnhai wakeword <add|remove|list> [word]"));
+        inGame.add(BridgeJson.primitive("/gtnhai status | pause | resume | help | clear | <task>"));
+        inGame.add(BridgeJson.primitive("/ai ... (alias of /gtnhai)"));
         body.add("inGameCommands", inGame);
         sendJson(ctx, HttpResponseStatus.OK, body);
     }
@@ -471,8 +586,11 @@ public final class WsProtocolHandler extends SimpleChannelInboundHandler<Object>
         body.addProperty("version", GtnhAiBridgeMod.VERSION);
         body.addProperty("description", "GTNH AI Bridge - loopback only control surface");
         body.addProperty("websocket", "ws://" + LocalNettyServer.HOST + ":" + port + WEBSOCKET_PATH);
+        body.addProperty("intro", "GET http://" + LocalNettyServer.HOST + ":" + port + INTRO_PATH);
         body.addProperty("health", "GET http://" + LocalNettyServer.HOST + ":" + port + HEALTH_PATH);
         body.addProperty("state", "GET http://" + LocalNettyServer.HOST + ":" + port + STATE_PATH);
+        body.addProperty("chat", "GET http://" + LocalNettyServer.HOST + ":" + port + CHAT_PATH);
+        body.addProperty("wakewords", "GET http://" + LocalNettyServer.HOST + ":" + port + WAKEWORDS_PATH);
         body.addProperty("quests", "GET http://" + LocalNettyServer.HOST + ":" + port + QUESTS_PATH);
         body.addProperty("recipes", "GET http://" + LocalNettyServer.HOST + ":" + port + RECIPES_PATH);
         body.addProperty("screenshot", "GET http://" + LocalNettyServer.HOST + ":" + port + SCREENSHOT_PATH);
@@ -496,9 +614,13 @@ public final class WsProtocolHandler extends SimpleChannelInboundHandler<Object>
     }
 
     private void sendJson(ChannelHandlerContext ctx, HttpResponseStatus status, JsonObject body) {
-        ByteBuf content = Unpooled.copiedBuffer(gson.toJson(body), CharsetUtil.UTF_8);
+        sendText(ctx, status, gson.toJson(body), "application/json; charset=UTF-8");
+    }
+
+    private void sendText(ChannelHandlerContext ctx, HttpResponseStatus status, String bodyText, String contentType) {
+        ByteBuf content = Unpooled.copiedBuffer(bodyText == null ? "" : bodyText, CharsetUtil.UTF_8);
         FullHttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, status, content);
-        response.headers().set(HttpHeaders.Names.CONTENT_TYPE, "application/json; charset=UTF-8");
+        response.headers().set(HttpHeaders.Names.CONTENT_TYPE, contentType);
         response.headers().set(HttpHeaders.Names.CONTENT_LENGTH, Integer.valueOf(content.readableBytes()));
         response.headers().set(HttpHeaders.Names.CONNECTION, HttpHeaders.Values.CLOSE);
         response.headers().set(HttpHeaders.Names.CACHE_CONTROL, "no-store, no-cache, must-revalidate");

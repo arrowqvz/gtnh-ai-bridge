@@ -51,7 +51,9 @@ public final class ActionRegistry implements ActionFactory {
                     GuiClickAction.NAME,
                     AttackEntityAction.NAME,
                     QuestAction.NAME,
-                    SendChatAction.NAME));
+                    SendChatAction.NAME,
+                    SetFlightAction.NAME,
+                    OcInputAction.NAME));
 
     private final Minecraft mc;
 
@@ -135,6 +137,12 @@ public final class ActionRegistry implements ActionFactory {
         }
         if (SendChatAction.NAME.equals(name)) {
             return new SendChatAction(host, params);
+        }
+        if (SetFlightAction.NAME.equals(name)) {
+            return new SetFlightAction(host, params);
+        }
+        if (OcInputAction.NAME.equals(name)) {
+            return new OcInputAction(host, params);
         }
         return null;
     }

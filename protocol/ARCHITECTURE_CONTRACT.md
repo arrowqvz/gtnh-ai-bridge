@@ -305,3 +305,22 @@ Whenever this project reaches a new milestone or completes significant capabilit
 4. **NEI Recipe Lookup (`get_recipes` / `GET /recipes` / `NeiRecipeScanner`)**:
    - Read-only command accepted while `PAUSED`, reflectively querying NEI `ItemList` / `GuiCraftingRecipe` / `GuiUsageRecipe` (with `CraftingManager` / `FurnaceRecipes` fallback) and emitting structured `outputs`, `ingredients` (with `gridSlot 1..9` & `alternatives`), `others`, and `gridSpec` (`1=...,2=...`).
    - Hard agent rule: **Always query NEI (`skills_cli.py recipe <query>`) before crafting unfamiliar recipes; never trial-and-error in a crafting table.**
+
+
+## 12. 1.4.0 Extensions (Intro, Chat/Wakewords, Flight, Travel Staff, AE2 & OpenComputers)
+
+1. **Mod Built-in Intro (`GET /intro`, `cmd: "get_intro"`, `/gtnhai intro`)**:
+   - Returns structured JSON (or Markdown via `GET /intro?format=text`) describing all endpoints, atomic actions, parameters, prohibitions, and tips.
+   - `/gtnhai` and `/ai` client commands both support `intro`, `wakeword <add|remove|list>`, `status`, `pause`, `resume`, `help`, `clear`, and `<task>`.
+2. **Client Chat Ring Buffer & Multi-Wakeword Config (`GET /chat`, `GET /wakewords`, `CHAT_MESSAGE`, `WAKEWORD_TRIGGERED`)**:
+   - Subscribes to `ClientChatReceivedEvent`, stores recent messages in a bounded ring buffer (`ChatHistoryBuffer`), strips `§` formatting codes, parses senders, and pushes real-time `CHAT_MESSAGE` events over WebSocket.
+   - `WakewordConfigStore` persists multiple custom wakewords in UTF-8 `<config>/gtnhaibridge.json`, ignores `[GTNH-AI]` self-messages, and emits `WAKEWORD_TRIGGERED` + queues a `"wakeword"` trigger without auto-resuming control (external Agent decides whether to take over).
+3. **Flight Control & 3D Flight Navigation (`allowFlying` / `isFlying` / `set_flight`)**:
+   - `PlayerInfo` exports `allowFlying`, `isFlying`, `flySpeed`.
+   - `set_flight` toggles `player.capabilities.isFlying` and dispatches vanilla `player.sendPlayerAbilities()` (zero custom network packets) with optional `liftTicks` on takeoff.
+4. **EnderIO Staff of Traveling (`energyStored`, `maxEnergyStored`, `isTravelStaff`, `use_item.sneak`)**:
+   - `ItemInfo` exports RF/EU energy (`IEnergyContainerItem` / NBT `Energy` / `GT.ItemCharge`) and `isTravelStaff` for `EnderIO:itemTravelStaff`.
+   - `use_item` supports `sneak: boolean` so `sneak=true` triggers `doBlink` and `sneak=false` triggers Travel Anchor teleportation.
+5. **Pure-Client AE2 & OpenComputers Inspection and Control (`guiMeta.ae2`, `guiMeta.oc`, `oc_input`)**:
+   - `Ae2GuiInspector` reflectively reads ME Terminal / Crafting Terminal / Pattern Terminal (`repo.view`, `searchField`, `monitorableSlots`), `GuiCraftConfirm` (`storage`, `pending`, `missing` materials, CPU bytes/errors), and `GuiCraftingCPU` / `GuiCraftingStatus` entries, while `SlotOwnershipInspector` marks AE2 `SlotFake*` / `SlotPatternTerm` as `isPhantom=true`.
+   - `OcGuiInspector` reads non-container `li.cil.oc.client.gui.Screen` `TextBuffer` lines and `Case` power status; `oc_input` injects clipboard text, Enter, Ctrl+C, or raw key codes via OC's client `TextBuffer` API and returns updated screen lines after `waitTicks`.

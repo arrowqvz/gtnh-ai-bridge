@@ -73,6 +73,14 @@ public final class MainThreadTaskQueue {
     public static final String CMD_GET_QUESTS = "get_quests";
     /** {@code cmd} value for the read only NEI recipe lookup (1.3.2). */
     public static final String CMD_GET_RECIPES = "get_recipes";
+    /** {@code cmd} value for the built-in self-describing intro document (1.4.0). */
+    public static final String CMD_GET_INTRO = "get_intro";
+    /** {@code cmd} value to poll recent received chat messages (1.4.0). */
+    public static final String CMD_GET_CHAT = "get_chat";
+    /** {@code cmd} value to read configured client wakewords (1.4.0). */
+    public static final String CMD_GET_WAKEWORDS = "get_wakewords";
+    /** {@code cmd} value to add/remove/list configured client wakewords (1.4.0). */
+    public static final String CMD_MANAGE_WAKEWORDS = "manage_wakewords";
     /** {@code cmd} value to read queued in-game /ai triggers (1.3.0). */
     public static final String CMD_GET_TRIGGERS = "get_triggers";
     /** {@code cmd} value to acknowledge/clear in-game /ai triggers (1.3.0). */
@@ -190,6 +198,53 @@ public final class MainThreadTaskQueue {
             doc.addProperty("reason", "recipe lookup is not supported by this context");
             doc.add("recipes", BridgeJson.array());
             return doc;
+        }
+
+        /**
+         * Returns the built-in structured Intro documentation (1.4.0, read-only and allowed while paused).
+         *
+         * @return intro JSON document, never {@code null}
+         */
+        default JsonObject buildIntroDocument() {
+            return BridgeIntroDocument.buildIntroJson(17710, WakewordConfigStore.DEFAULT_WAKEWORDS);
+        }
+
+        /**
+         * Queries buffered client chat history (1.4.0, read-only and allowed while paused).
+         *
+         * @param params optional {@code sinceId}, {@code limit}, {@code wakewordsOnly}
+         * @return chat history JSON document, never {@code null}
+         */
+        default JsonObject getChatHistoryJson(JsonObject params) {
+            JsonObject doc = BridgeJson.object();
+            doc.addProperty("count", 0);
+            doc.addProperty("bufferedCount", 0);
+            doc.addProperty("latestId", 0L);
+            doc.add("wakewords", BridgeJson.array());
+            doc.add("messages", BridgeJson.array());
+            return doc;
+        }
+
+        /**
+         * Returns configured client wakewords (1.4.0, read-only and allowed while paused).
+         *
+         * @return wakewords JSON document, never {@code null}
+         */
+        default JsonObject getWakewordsJson() {
+            JsonObject doc = BridgeJson.object();
+            doc.addProperty("count", 0);
+            doc.add("wakewords", BridgeJson.array());
+            return doc;
+        }
+
+        /**
+         * Adds, removes, or lists configured client wakewords (1.4.0, allowed while paused).
+         *
+         * @param params {@code op} ({@code add|remove|list}), optional {@code word}
+         * @return updated wakewords JSON document
+         */
+        default JsonObject manageWakewordsJson(JsonObject params) {
+            return getWakewordsJson();
         }
 
         /**
@@ -492,6 +547,14 @@ public final class MainThreadTaskQueue {
             handleGetQuests(request, reqId, tick);
         } else if (CMD_GET_RECIPES.equals(command)) {
             handleGetRecipes(request, reqId, tick, BridgeJson.getObject(payload, "params"));
+        } else if (CMD_GET_INTRO.equals(command)) {
+            handleGetIntro(request, reqId, tick);
+        } else if (CMD_GET_CHAT.equals(command)) {
+            handleGetChat(request, reqId, tick, BridgeJson.getObject(payload, "params"));
+        } else if (CMD_GET_WAKEWORDS.equals(command)) {
+            handleGetWakewords(request, reqId, tick);
+        } else if (CMD_MANAGE_WAKEWORDS.equals(command)) {
+            handleManageWakewords(request, reqId, tick, BridgeJson.getObject(payload, "params"));
         } else if (CMD_GET_TRIGGERS.equals(command)) {
             handleGetTriggers(request, reqId, tick, BridgeJson.getObject(payload, "params"));
         } else if (CMD_ACK_TRIGGERS.equals(command)) {
@@ -608,6 +671,72 @@ public final class MainThreadTaskQueue {
         data.addProperty("pauseReason", context.getPauseReason().name());
         response.add("data", data);
         request.complete(response);
+    }
+
+    private void handleGetIntro(Request request, String reqId, long tick) {
+        JsonObject response = BridgeJson.response(reqId, true, context.isPaused(), context.getPauseReason());
+        JsonObject data = context.buildIntroDocument();
+        if (data == null) {
+            data = BridgeIntroDocument.buildIntroJson(17710, WakewordConfigStore.DEFAULT_WAKEWORDS);
+        }
+        data.addProperty("tick", tick);
+        response.add("data", data);
+        request.complete(response);
+    }
+
+    private void handleGetChat(Request request, String reqId, long tick, JsonObject params) {
+        JsonObject response = BridgeJson.response(reqId, true, context.isPaused(), context.getPauseReason());
+        JsonObject data = context.getChatHistoryJson(params == null ? BridgeJson.object() : params);
+        if (data == null) {
+            data = BridgeJson.object();
+            data.addProperty("count", 0);
+            data.add("messages", BridgeJson.array());
+        }
+        data.addProperty("tick", tick);
+        response.add("data", data);
+        request.complete(response);
+    }
+
+    private void handleGetWakewords(Request request, String reqId, long tick) {
+        JsonObject response = BridgeJson.response(reqId, true, context.isPaused(), context.getPauseReason());
+        JsonObject data = context.getWakewordsJson();
+        if (data == null) {
+            data = BridgeJson.object();
+            data.addProperty("count", 0);
+            data.add("wakewords", BridgeJson.array());
+        }
+        data.addProperty("tick", tick);
+        response.add("data", data);
+        request.complete(response);
+    }
+
+    private void handleManageWakewords(Request request, String reqId, long tick, JsonObject params) {
+        try {
+            JsonObject data = context.manageWakewordsJson(params == null ? BridgeJson.object() : params);
+            if (data == null) {
+                data = BridgeJson.object();
+            }
+            data.addProperty("tick", tick);
+            JsonObject response = BridgeJson.response(reqId, true, context.isPaused(), context.getPauseReason());
+            response.add("data", data);
+            request.complete(response);
+        } catch (IllegalArgumentException invalid) {
+            request.complete(
+                    BridgeJson.errorResponse(
+                            reqId,
+                            context.isPaused(),
+                            context.getPauseReason(),
+                            ERROR_INVALID_REQUEST,
+                            describe(invalid, CMD_MANAGE_WAKEWORDS)));
+        } catch (Throwable throwable) {
+            request.complete(
+                    BridgeJson.errorResponse(
+                            reqId,
+                            context.isPaused(),
+                            context.getPauseReason(),
+                            ERROR_EXECUTION_ERROR,
+                            "manage_wakewords failed: " + throwable));
+        }
     }
 
     private void handleGetTriggers(Request request, String reqId, long tick, JsonObject params) {

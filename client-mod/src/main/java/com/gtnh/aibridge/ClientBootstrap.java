@@ -51,11 +51,25 @@ public final class ClientBootstrap {
     public static final long REQUEST_TIMEOUT_MILLIS = 65000L;
 
     private static boolean initialized;
+    private static java.io.File configDir;
     private static KeyBinding toggleKey;
     private static AiStateController controller;
     private static LocalNettyServer server;
 
     private ClientBootstrap() {}
+
+    /**
+     * Records Forge's mod configuration directory during {@code preInit} so client wakewords persist in
+     * {@code config/gtnhaibridge.json}.
+     *
+     * @param modConfigDir Forge configuration directory (may be {@code null})
+     */
+    public static synchronized void configure(java.io.File modConfigDir) {
+        configDir = modConfigDir;
+        if (controller != null && modConfigDir != null) {
+            controller.getWakewordConfig().attachConfigFile(modConfigDir);
+        }
+    }
 
     /**
      * Registers the key binding, the safety controller, the loopback server and the shutdown hook.
@@ -77,13 +91,17 @@ public final class ClientBootstrap {
         ClientRegistry.registerKeyBinding(toggleKey);
 
         controller = new AiStateController(toggleKey);
+        if (configDir != null) {
+            controller.getWakewordConfig().attachConfigFile(configDir);
+        }
         controller.setActionFactory(new ActionRegistry(Minecraft.getMinecraft()));
         controller.register();
         try {
-            ClientCommandHandler.instance.registerCommand(new AiBridgeClientCommand(controller));
-            GtnhAiBridgeMod.LOGGER.info("[GTNH-AI] registered client command /ai");
+            ClientCommandHandler.instance.registerCommand(new AiBridgeClientCommand(controller, "ai"));
+            ClientCommandHandler.instance.registerCommand(new AiBridgeClientCommand(controller, "gtnhai"));
+            GtnhAiBridgeMod.LOGGER.info("[GTNH-AI] registered client commands /ai and /gtnhai");
         } catch (Throwable throwable) {
-            GtnhAiBridgeMod.LOGGER.warn("[GTNH-AI] failed to register /ai command: {}", throwable.toString());
+            GtnhAiBridgeMod.LOGGER.warn("[GTNH-AI] failed to register /ai /gtnhai commands: {}", throwable.toString());
         }
 
         server = new LocalNettyServer(

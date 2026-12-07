@@ -65,6 +65,8 @@ EXAMPLE_PARAMS = {
     ActionName.ATTACK_ENTITY: {"maxRange": 4.0},
     ActionName.QUEST_ACTION: {"op": "claim", "questId": "AAAAAAAAAAAAAAAAAAAAAA=="},
     ActionName.SEND_CHAT: {"message": "/home"},
+    ActionName.SET_FLIGHT: {"flying": True},
+    ActionName.OC_INPUT: {"text": "ls", "enter": True},
     ActionName.STOP_ALL: {"reason": "test"},
 }
 
@@ -92,7 +94,7 @@ def test_enums_match_protocol_schema(protocol_schema):
     assert {member.value for member in HitType} == set(
         definitions["CrosshairInfo"]["properties"]["hitType"]["enum"]
     )
-    assert len(ActionName) == 16
+    assert len(ActionName) == 18
 
 
 @pytest.mark.parametrize(

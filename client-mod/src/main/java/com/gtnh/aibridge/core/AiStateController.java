@@ -26,6 +26,7 @@ import net.minecraft.client.gui.GuiIngameMenu;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.world.World;
+import net.minecraftforge.client.event.ClientChatReceivedEvent;
 import net.minecraftforge.client.event.RenderGameOverlayEvent;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.world.WorldEvent;
@@ -82,6 +83,8 @@ public final class AiStateController implements MainThreadTaskQueue.Context {
     private final InventoryScanner inventoryScanner = new InventoryScanner();
     private final QuestProgressScanner questScanner = new QuestProgressScanner();
     private final NeiRecipeScanner neiRecipeScanner = new NeiRecipeScanner();
+    private final WakewordConfigStore wakewordConfig = new WakewordConfigStore();
+    private final ChatHistoryBuffer chatBuffer = new ChatHistoryBuffer();
     private final MiningStateGuard miningGuard = new MiningStateGuard();
 
     private volatile boolean paused = true;
@@ -157,6 +160,20 @@ public final class AiStateController implements MainThreadTaskQueue.Context {
      */
     public KeyBinding getToggleKey() {
         return toggleKey;
+    }
+
+    /**
+     * @return client wakeword configuration store (1.4.0)
+     */
+    public WakewordConfigStore getWakewordConfig() {
+        return wakewordConfig;
+    }
+
+    /**
+     * @return client chat history ring buffer (1.4.0)
+     */
+    public ChatHistoryBuffer getChatBuffer() {
+        return chatBuffer;
     }
 
     /**
@@ -261,6 +278,74 @@ public final class AiStateController implements MainThreadTaskQueue.Context {
             wasInWorld = false;
             wasDead = false;
             lastDimensionId = null;
+        }
+    }
+
+    /**
+     * Captures incoming client chat/system messages into the ring buffer, pushes real-time {@code CHAT_MESSAGE}
+     * WebSocket events, and emits {@code WAKEWORD_TRIGGERED} + queues a wakeup trigger when any configured client
+     * wakeword matches (1.4.0). Does NOT auto-resume AI control; the external agent decides whether to take over.
+     *
+     * @param event Forge client chat event
+     */
+    @SubscribeEvent
+    public void onClientChatReceived(ClientChatReceivedEvent event) {
+        if (event == null || event.message == null) {
+            return;
+        }
+        String raw;
+        try {
+            raw = event.message.getUnformattedText();
+        } catch (Throwable ignored) {
+            return;
+        }
+        recordIncomingChat(raw);
+    }
+
+    /**
+     * Records a raw chat message into {@link #chatBuffer} and emits corresponding WebSocket events.
+     *
+     * @param rawText unformatted text received by the client
+     * @return stored entry or {@code null} when blank
+     */
+    public ChatHistoryBuffer.Entry recordIncomingChat(String rawText) {
+        ChatHistoryBuffer.Entry entry = chatBuffer.record(rawText, wakewordConfig);
+        if (entry == null) {
+            return null;
+        }
+        broadcastWithData(BridgeJson.EVENT_CHAT_MESSAGE, entry.text, entry.toJson());
+        if (entry.hasWakewordMatch()) {
+            JsonObject wakeData = entry.toJson();
+            wakeData.addProperty("chatId", entry.id);
+            recordWakewordTrigger(entry);
+            broadcastWithData(BridgeJson.EVENT_WAKEWORD_TRIGGERED, entry.text, wakeData);
+            LOGGER.info("[GTNH-AI] wakeword matched in chat #{}: {} (words={})",
+                    Long.valueOf(entry.id), entry.text, entry.matchedWakewords);
+        }
+        return entry;
+    }
+
+    private void recordWakewordTrigger(ChatHistoryBuffer.Entry entry) {
+        long id = triggerSequence.incrementAndGet();
+        JsonObject trigger = BridgeJson.object();
+        trigger.addProperty("id", id);
+        trigger.addProperty("timestampMillis", entry.timestampMillis);
+        trigger.addProperty("command", "wakeword");
+        trigger.addProperty("chatId", entry.id);
+        if (entry.sender != null) {
+            trigger.addProperty("sender", entry.sender);
+        }
+        trigger.addProperty("text", entry.text);
+        JsonArray words = BridgeJson.array();
+        for (String w : entry.matchedWakewords) {
+            words.add(BridgeJson.primitive(w));
+        }
+        trigger.add("matchedWakewords", words);
+        synchronized (pendingTriggers) {
+            while (pendingTriggers.size() >= MAX_PENDING_TRIGGERS) {
+                pendingTriggers.removeFirst();
+            }
+            pendingTriggers.addLast(trigger);
         }
     }
 
@@ -441,13 +526,17 @@ public final class AiStateController implements MainThreadTaskQueue.Context {
     }
 
     private void broadcast(String eventName, String detail) {
+        broadcastWithData(eventName, detail, null);
+    }
+
+    private void broadcastWithData(String eventName, String detail, JsonObject data) {
         BridgeEventSink sink = this.eventSink;
         if (sink == null) {
             return;
         }
         try {
             sink.broadcastEvent(
-                    BridgeJson.event(eventName, paused, pauseReason, detail, taskQueue.getTick()));
+                    BridgeJson.eventWithData(eventName, paused, pauseReason, detail, taskQueue.getTick(), data));
         } catch (Throwable throwable) {
             LOGGER.warn("[GTNH-AI] failed to broadcast '{}': {}", eventName, throwable.toString());
         }
@@ -706,6 +795,54 @@ public final class AiStateController implements MainThreadTaskQueue.Context {
     @Override
     public JsonObject queryRecipes(JsonObject params) {
         return neiRecipeScanner.query(params);
+    }
+
+    @Override
+    public JsonObject buildIntroDocument() {
+        return BridgeIntroDocument.buildIntroJson(
+                com.gtnh.aibridge.server.LocalNettyServer.resolvePort(),
+                wakewordConfig.list());
+    }
+
+    @Override
+    public JsonObject getChatHistoryJson(JsonObject params) {
+        Long sinceId = null;
+        int limit = ChatHistoryBuffer.DEFAULT_QUERY_LIMIT;
+        boolean wakewordsOnly = false;
+        if (params != null) {
+            if (params.has("sinceId") && !params.get("sinceId").isJsonNull()) {
+                sinceId = Long.valueOf(BridgeJson.getLong(params, "sinceId", 0L));
+            }
+            limit = BridgeJson.getInt(params, "limit", limit);
+            wakewordsOnly = BridgeJson.getBoolean(params, "wakewordsOnly", false);
+        }
+        return chatBuffer.queryJson(sinceId, limit, wakewordsOnly, wakewordConfig);
+    }
+
+    @Override
+    public JsonObject getWakewordsJson() {
+        return wakewordConfig.toJson();
+    }
+
+    @Override
+    public JsonObject manageWakewordsJson(JsonObject params) {
+        String op = BridgeJson.getString(params, "op", "list").trim().toLowerCase(java.util.Locale.ROOT);
+        String word = BridgeJson.getString(params, "word", null);
+        boolean changed = false;
+        if ("add".equals(op)) {
+            changed = wakewordConfig.add(word);
+        } else if ("remove".equals(op) || "del".equals(op) || "rm".equals(op)) {
+            changed = wakewordConfig.remove(word);
+        } else if (!"list".equals(op)) {
+            throw new IllegalArgumentException("params.op must be one of add, remove, list");
+        }
+        JsonObject out = wakewordConfig.toJson();
+        out.addProperty("op", op);
+        out.addProperty("changed", changed);
+        if (word != null) {
+            out.addProperty("word", word.trim());
+        }
+        return out;
     }
 
     @Override

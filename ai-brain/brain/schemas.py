@@ -69,6 +69,8 @@ class EventName(str, Enum):
     SAFETY_AUTO_PAUSED = "SAFETY_AUTO_PAUSED"
     BRIDGE_HELLO = "BRIDGE_HELLO"
     IN_GAME_TRIGGER = "IN_GAME_TRIGGER"
+    CHAT_MESSAGE = "CHAT_MESSAGE"
+    WAKEWORD_TRIGGERED = "WAKEWORD_TRIGGERED"
 
 
 class Command(str, Enum):
@@ -78,6 +80,10 @@ class Command(str, Enum):
     GET_STATE = "get_state"
     GET_QUESTS = "get_quests"
     GET_RECIPES = "get_recipes"
+    GET_INTRO = "get_intro"
+    GET_CHAT = "get_chat"
+    GET_WAKEWORDS = "get_wakewords"
+    MANAGE_WAKEWORDS = "manage_wakewords"
     GET_TRIGGERS = "get_triggers"
     ACK_TRIGGERS = "ack_triggers"
     SET_PAUSED = "set_paused"
@@ -85,7 +91,7 @@ class Command(str, Enum):
 
 
 class ActionName(str, Enum):
-    """``messages.clientToServer.action`` — the atomic actions (1.3.2)."""
+    """``messages.clientToServer.action`` — the atomic actions (1.4.0)."""
 
     LOOK_AT = "look_at"
     MOVE_STEP = "move_step"
@@ -102,6 +108,8 @@ class ActionName(str, Enum):
     ATTACK_ENTITY = "attack_entity"
     QUEST_ACTION = "quest_action"
     SEND_CHAT = "send_chat"
+    SET_FLIGHT = "set_flight"
+    OC_INPUT = "oc_input"
     STOP_ALL = "stop_all"
 
 
@@ -182,6 +190,9 @@ class ItemInfo(BridgeModel):
     tinkers_modifiers: int | None = None
     is_food_container: bool = False
     lunchbag_contents: list[dict[str, Any]] = Field(default_factory=list)
+    energy_stored: int | None = None
+    max_energy_stored: int | None = None
+    is_travel_staff: bool = False
 
     # -- durability helpers (GT5 ToolStats & vanilla) -------------------
 
@@ -288,6 +299,9 @@ class PlayerInfo(BridgeModel):
     on_ground: bool
     in_water: bool = False
     air: int | None = None
+    allow_flying: bool = False
+    is_flying: bool = False
+    fly_speed: float | None = None
     is_dead: bool = False
     dimension: int
     hurt_time: int = 0
@@ -451,6 +465,18 @@ class OpenGuiInfo(BridgeModel):
     @property
     def empty_slot_count(self) -> int:
         return sum(1 for slot in self.container_slots if slot.item is None)
+
+    @property
+    def ae2(self) -> dict[str, Any] | None:
+        if isinstance(self.gui_meta, dict) and isinstance(self.gui_meta.get("ae2"), dict):
+            return self.gui_meta["ae2"]
+        return None
+
+    @property
+    def oc(self) -> dict[str, Any] | None:
+        if isinstance(self.gui_meta, dict) and isinstance(self.gui_meta.get("oc"), dict):
+            return self.gui_meta["oc"]
+        return None
 
 
 class InventoryInfo(BridgeModel):
@@ -621,6 +647,7 @@ class BridgeEvent(BridgeModel):
     pause_reason: PauseReason
     detail: str | None = None
     tick: int
+    data: dict[str, Any] | None = None
 
     @property
     def is_pause(self) -> bool:
@@ -747,6 +774,7 @@ class UseItemParams(ActionParams):
 
     ticks: int = Field(default=1, ge=1, le=200)
     release: bool = True
+    sneak: bool = False
 
 
 class WindowClickParams(ActionParams):
@@ -854,6 +882,34 @@ class SendChatParams(ActionParams):
         return self
 
 
+class SetFlightParams(ActionParams):
+    """Toggle player flight via vanilla capabilities packet (1.4.0)."""
+
+    action: ClassVar[ActionName] = ActionName.SET_FLIGHT
+
+    flying: bool
+    lift_ticks: int | None = Field(default=None, ge=0, le=20)
+
+
+class OcInputParams(ActionParams):
+    """Inject text / Enter / Ctrl+C / key press into an open OpenComputers Screen (1.4.0)."""
+
+    action: ClassVar[ActionName] = ActionName.OC_INPUT
+
+    text: str | None = Field(default=None, max_length=512)
+    enter: bool | None = None
+    ctrl_c: bool = False
+    key_code: int | None = None
+    wait_ticks: int = Field(default=5, ge=0, le=100)
+
+    @model_validator(mode="after")
+    def _require_any_input(self) -> "OcInputParams":
+        has_text = bool(self.text)
+        if not has_text and not self.enter and not self.ctrl_c and self.key_code is None:
+            raise ValueError("oc_input requires at least one of 'text', 'enter', 'ctrlC', or 'keyCode'")
+        return self
+
+
 class StopAllParams(ActionParams):
     """Cancel everything the bridge is currently doing."""
 
@@ -879,6 +935,8 @@ ACTION_PARAM_MODELS: dict[ActionName, type[ActionParams]] = {
     ActionName.ATTACK_ENTITY: AttackEntityParams,
     ActionName.QUEST_ACTION: QuestActionParams,
     ActionName.SEND_CHAT: SendChatParams,
+    ActionName.SET_FLIGHT: SetFlightParams,
+    ActionName.OC_INPUT: OcInputParams,
     ActionName.STOP_ALL: StopAllParams,
 }
 
@@ -898,6 +956,8 @@ AnyActionParams: TypeAlias = (
     | AttackEntityParams
     | QuestActionParams
     | SendChatParams
+    | SetFlightParams
+    | OcInputParams
     | StopAllParams
 )
 
@@ -1022,6 +1082,7 @@ __all__ = [
     "MineBlockParams",
     "MoveDirection",
     "MoveStepParams",
+    "OcInputParams",
     "OpenGuiInfo",
     "OpenInventoryParams",
     "PauseReason",
@@ -1033,6 +1094,7 @@ __all__ = [
     "ScreenshotParams",
     "SelectHotbarParams",
     "SendChatParams",
+    "SetFlightParams",
     "StateSnapshot",
     "StopAllParams",
     "UseItemParams",

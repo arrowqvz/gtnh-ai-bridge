@@ -36,6 +36,7 @@ public final class UseItemAction implements ITickAction {
     private final ActionHost host;
     private final int ticks;
     private final boolean release;
+    private final boolean sneak;
 
     private boolean started;
     private int elapsed;
@@ -53,6 +54,7 @@ public final class UseItemAction implements ITickAction {
         ActionParams reader = ActionParams.of(params);
         this.ticks = reader.optIntInRange("ticks", DEFAULT_TICKS, MIN_TICKS, MAX_TICKS);
         this.release = reader.optBoolean("release", DEFAULT_RELEASE);
+        this.sneak = reader.optBoolean("sneak", false);
     }
 
     @Override
@@ -64,6 +66,9 @@ public final class UseItemAction implements ITickAction {
     public boolean tick() {
         if (!this.started) {
             this.started = true;
+            if (this.sneak) {
+                this.host.setKeyState(ActionHost.Key.SNEAK, true);
+            }
             this.host.setKeyState(ActionHost.Key.USE_ITEM, true);
             this.host.sendUseItem();
         }
@@ -75,6 +80,9 @@ public final class UseItemAction implements ITickAction {
             this.host.setKeyState(ActionHost.Key.USE_ITEM, false);
             this.host.stopUsingItem();
         }
+        if (this.sneak) {
+            this.host.setKeyState(ActionHost.Key.SNEAK, false);
+        }
         return true;
     }
 
@@ -85,6 +93,9 @@ public final class UseItemAction implements ITickAction {
             this.host.setKeyState(ActionHost.Key.USE_ITEM, false);
             this.host.stopUsingItem();
         }
+        if (this.sneak) {
+            this.host.setKeyState(ActionHost.Key.SNEAK, false);
+        }
     }
 
     @Override
@@ -92,7 +103,15 @@ public final class UseItemAction implements ITickAction {
         JsonObject data = BridgeJson.object();
         data.addProperty("ticks", this.elapsed);
         data.addProperty("release", this.release);
+        data.addProperty("sneak", this.sneak);
         return data;
+    }
+
+    /**
+     * @return {@code true} when sneak is held while using the item (e.g. EnderIO Travel Staff blink)
+     */
+    public boolean isSneak() {
+        return sneak;
     }
 
     /**

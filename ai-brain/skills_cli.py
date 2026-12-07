@@ -2636,8 +2636,9 @@ class Skills:
         auto_resume: bool = False,
         max_iterations: int = 200,
         sprint: bool | None = None,
+        fly: bool | None = None,
     ) -> dict[str, Any]:
-        """Closed-loop navigation to ``(x + 0.5, y + 0.5, z + 0.5)``."""
+        """Closed-loop navigation to ``(x + 0.5, y + 0.5, z + 0.5)`` (ground 3D A* or 3D flight)."""
 
         state = await self._state(radius=5, y_radius=3, max_blocks=1024, ore_quota=24)
         self._require_world(state)
@@ -2652,6 +2653,20 @@ class Skills:
         assert player is not None
         baseline = player.health
         guard_ctx: dict[str, Any] = {"minor_scrapes": 0, "last_health": baseline}
+        if fly is True or (fly is None and player.is_flying):
+            return await self._goto_flying(
+                state,
+                x,
+                y,
+                z,
+                range_=range_,
+                timeout=timeout,
+                max_iterations=max_iterations,
+                sprint=sprint,
+                baseline=baseline,
+                guard_ctx=guard_ctx,
+                force_enable=bool(fly is True),
+            )
         target = (float(x) + 0.5, float(y) + 0.5, float(z) + 0.5)
         deadline = time.monotonic() + max(0.05, float(timeout))
         history: list[float] = []
@@ -2865,6 +2880,123 @@ class Skills:
         diag = self._stuck_diagnostic(state, state.player) if state.player else "timeout"
         await self._stop()
         raise StuckTimeout(f"STUCK_TIMEOUT ({diag})")
+
+    async def _goto_flying(
+        self,
+        state: StateSnapshot,
+        x: float,
+        y: float,
+        z: float,
+        *,
+        range_: float,
+        timeout: float,
+        max_iterations: int,
+        sprint: bool | None,
+        baseline: float,
+        guard_ctx: dict[str, Any],
+        force_enable: bool,
+    ) -> dict[str, Any]:
+        """Free 3D flight navigation (ignores ground fall-drop hazards; steers around solid walls & lava)."""
+
+        player = state.player
+        assert player is not None
+        if not player.is_flying:
+            if not player.allow_flying:
+                raise SkillError(
+                    "[ABORT: CANNOT_FLY] player.allowFlying is False (equip flight gear such as Infinity Armor / Angel Ring first)"
+                )
+            resp = await self._act(ActionName.SET_FLIGHT, {"flying": True})
+            if not resp.ok:
+                raise SkillError(f"[ABORT: SET_FLIGHT] {self._error_text(resp)}")
+            state = await self._state(radius=5, y_radius=4, max_blocks=768, ore_quota=16)
+            player = state.player
+            assert player is not None
+
+        target = (float(x) + 0.5, float(y) + EYE_HEIGHT, float(z) + 0.5)
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        iterations = 0
+        blocked = 0
+        last_dist = distance3(player.pos, target)
+
+        while time.monotonic() < deadline and iterations < max_iterations:
+            iterations += 1
+            await self._guard(state, baseline, guard_ctx=guard_ctx)
+            player = state.player
+            assert player is not None
+
+            current_dist = distance3(player.pos, target)
+            if current_dist <= range_:
+                return {
+                    "ok": True,
+                    "mode": "flight",
+                    "iterations": iterations,
+                    "distance": round(current_dist, 3),
+                    "target": [float(x) + 0.5, float(y) + 0.5, float(z) + 0.5],
+                    "pos": [round(value, 3) for value in player.pos],
+                    "isFlying": player.is_flying,
+                }
+
+            if not player.is_flying and player.allow_flying:
+                await self._act(ActionName.SET_FLIGHT, {"flying": True})
+
+            dx = target[0] - player.pos[0]
+            dy = target[1] - player.pos[1]
+            dz = target[2] - player.pos[2]
+            horiz = math.hypot(dx, dz)
+
+            px = int(math.floor(player.pos[0]))
+            py = feet_y(player)
+            pz = int(math.floor(player.pos[2]))
+
+            ux = int(round(dx / horiz)) if horiz > 0.3 else 0
+            uz = int(round(dz / horiz)) if horiz > 0.3 else 0
+            ahead_feet = self._block_at(state, (px + ux, py, pz + uz))
+            ahead_head = self._block_at(state, (px + ux, py + 1, pz + uz))
+            lava_ahead = (ahead_feet is not None and is_lava_block(ahead_feet)) or (
+                ahead_head is not None and is_lava_block(ahead_head)
+            )
+            solid_ahead = is_blocking_block(ahead_feet) or is_blocking_block(ahead_head)
+
+            if lava_ahead or (solid_ahead and horiz > 0.7):
+                await self._act(ActionName.MOVE_STEP, {"direction": "jump", "ticks": 8})
+            elif horiz <= 0.8 and abs(dy) > 0.5:
+                vert_dir = "jump" if dy > 0 else "sneak"
+                ticks = max(4, min(14, int(abs(dy) * 4)))
+                await self._act(ActionName.MOVE_STEP, {"direction": vert_dir, "ticks": ticks})
+            else:
+                yaw, pitch = yaw_pitch_towards(player.pos, target)
+                await self._act(ActionName.LOOK_AT, {"yaw": round(yaw, 2), "pitch": round(pitch, 2)})
+                step_params: dict[str, Any] = {
+                    "direction": "forward",
+                    "ticks": max(6, min(16, int(max(horiz, abs(dy)) * 3))),
+                }
+                if sprint is not False and horiz > 4.0:
+                    step_params["sprint"] = True
+                if dy > 0.75:
+                    step_params["jump"] = True
+                elif dy < -0.75 and not player.on_ground:
+                    step_params["sneak"] = True
+                await self._act(ActionName.MOVE_STEP, step_params)
+
+            state = await self._state(radius=5, y_radius=4, max_blocks=768, ore_quota=16)
+            if state.player is None:
+                break
+            new_dist = distance3(state.player.pos, target)
+            if last_dist - new_dist < 0.08:
+                blocked += 1
+                if blocked >= 3:
+                    await self._act(ActionName.MOVE_STEP, {"direction": "jump", "ticks": 10})
+                    await self._act(ActionName.MOVE_STEP, {"direction": "right", "ticks": 8})
+                    state = await self._state(radius=5, y_radius=4, max_blocks=768, ore_quota=16)
+                if blocked >= 7:
+                    await self._stop()
+                    raise StuckTimeout(f"FLIGHT_STUCK ({self._stuck_diagnostic(state, state.player)})")
+            else:
+                blocked = 0
+            last_dist = new_dist
+
+        await self._stop()
+        raise StuckTimeout(f"FLIGHT_TIMEOUT ({self._stuck_diagnostic(state, state.player)})")
 
     # -- simple direct helpers ------------------------------------------
 
@@ -4444,6 +4576,534 @@ class Skills:
                 lines.append(f"      catalysts/others: {oth_txt}")
         return "\n".join(lines)
 
+    # -- v1.4.0 skills: intro, chat_log, wakeword, flight, travel, explore_interact, ae2, oc --
+
+    async def intro(self, *, as_json: bool = False) -> str | dict[str, Any]:
+        """Fetch built-in structured Intro documentation from the mod (read-only; works while PAUSED)."""
+
+        data = await self.client.get_intro()
+        payload = {"ok": True, **data}
+        if as_json:
+            return payload
+        lines = [
+            f"GTNH AI Bridge Intro (v{payload.get('version', '?')}) — {payload.get('architecture', '')}",
+            f"Summary: {payload.get('summary', '')}",
+            "Wakewords: " + (", ".join(payload.get("wakewords") or []) or "(none)"),
+            "Prohibitions:",
+        ]
+        for rule in payload.get("prohibitions") or []:
+            lines.append(f"  - {rule}")
+        lines.append("Tips:")
+        for tip in payload.get("tips") or []:
+            lines.append(f"  - {tip}")
+        return "\n".join(lines)
+
+    async def chat_log(
+        self,
+        *,
+        since_id: int | None = None,
+        limit: int = 30,
+        wakewords_only: bool = False,
+        as_json: bool = False,
+    ) -> str | dict[str, Any]:
+        """Poll recent received client chat messages (read-only; works while PAUSED)."""
+
+        data = await self.client.get_chat(
+            since_id=since_id, limit=max(1, min(256, int(limit))), wakewords_only=bool(wakewords_only)
+        )
+        payload = {"ok": True, **data}
+        if as_json:
+            return payload
+        msgs = payload.get("messages") or []
+        words = payload.get("wakewords") or []
+        lines = [
+            f"Chat History (count={len(msgs)}, latestId={payload.get('latestId', 0)}, "
+            f"wakewords={words})"
+        ]
+        if not msgs:
+            lines.append("  (no messages)")
+            return "\n".join(lines)
+        for m in msgs:
+            sender = m.get("sender") or m.get("type", "system")
+            wake_list = m.get("matchedWakewords") or []
+            wake_tag = f" [WAKE:{','.join(wake_list)}]" if wake_list else ""
+            lines.append(f"  [#{m.get('id')}] <{sender}> {m.get('content', m.get('text', ''))}{wake_tag}")
+        return "\n".join(lines)
+
+    async def wakeword(self, op: str = "list", word: str | None = None) -> dict[str, Any]:
+        """List, add, or remove configured client wakewords (works while PAUSED)."""
+
+        norm_op = str(op).strip().lower()
+        if norm_op == "list":
+            data = await self.client.get_wakewords()
+            return {"ok": True, "op": "list", **data}
+        if norm_op not in ("add", "remove", "del", "rm"):
+            raise SkillError(f"[ABORT: INVALID_OP] wakeword op must be list|add|remove, got {op!r}")
+        if not word or not str(word).strip():
+            raise SkillError(f"[ABORT: INVALID_WORD] wakeword '{norm_op}' requires a non-empty word")
+        data = await self.client.manage_wakewords(norm_op, str(word).strip())
+        return {"ok": True, **data}
+
+    async def flight(self, mode: str = "status") -> dict[str, Any]:
+        """Inspect or toggle player flight via ``set_flight`` (vanilla capabilities packet)."""
+
+        state = await self._state(radius=4, max_blocks=32)
+        self._require_world(state)
+        player = state.player
+        assert player is not None
+        norm = str(mode).strip().lower()
+        if norm == "status":
+            return {
+                "ok": True,
+                "allowFlying": player.allow_flying,
+                "isFlying": player.is_flying,
+                "flySpeed": player.fly_speed,
+                "onGround": player.on_ground,
+            }
+        self._require_active(state)
+        if norm in ("on", "start", "takeoff", "enable", "true"):
+            wanted = True
+        elif norm in ("off", "stop", "land", "disable", "false"):
+            wanted = False
+        elif norm == "toggle":
+            wanted = not player.is_flying
+        else:
+            raise SkillError(f"[ABORT: INVALID_MODE] flight mode must be status|on|off|toggle, got {mode!r}")
+        if wanted and not player.allow_flying:
+            raise SkillError(
+                "[ABORT: CANNOT_FLY] player.allowFlying is False (equip flight gear such as Angel Ring / Infinity Armor)"
+            )
+        resp = await self._act(ActionName.SET_FLIGHT, {"flying": wanted})
+        if not resp.ok:
+            raise SkillError(f"[ABORT: SET_FLIGHT] {self._error_text(resp)}")
+        return {"ok": True, **(resp.data or {})}
+
+    @staticmethod
+    def _find_travel_staff(state: StateSnapshot) -> ItemInfo | None:
+        if state.inventory is None:
+            return None
+        for item in state.inventory.slots:
+            if item.is_travel_staff or "travelstaff" in item.item.lower() or "staff of traveling" in item.display_name.lower():
+                return item
+        return None
+
+    async def travel(
+        self,
+        *,
+        mode: str = "auto",
+        pos: Sequence[float] | None = None,
+        yaw: float | None = None,
+        pitch: float | None = None,
+        min_energy: int = 1000,
+        allow_swap: bool = True,
+    ) -> dict[str, Any]:
+        """Use EnderIO Staff of Traveling (``EnderIO:itemTravelStaff``) with RF energy pre-check.
+
+        - ``blink``: sneak + right-click (``use_item(sneak=True)``) to blink in the aimed direction.
+        - ``anchor``: stand + right-click (``use_item(sneak=False)``) to teleport to an aimed Travel Anchor.
+        - ``auto``: uses ``anchor`` when aiming at a Travel Anchor block, otherwise ``blink``.
+        """
+
+        state = await self._state(radius=24, max_blocks=256, block_filter="travel")
+        self._require_world(state)
+        self._require_active(state)
+        player = state.player
+        assert player is not None
+
+        staff = self._find_travel_staff(state)
+        if staff is None:
+            raise SkillError(
+                "[ABORT: NO_TRAVEL_STAFF] EnderIO:itemTravelStaff not found in inventory"
+            )
+        if staff.energy_stored is not None and staff.energy_stored < int(min_energy):
+            raise SkillError(
+                f"[ABORT: LOW_ENERGY] Staff of Traveling has {staff.energy_stored} RF "
+                f"(< required {min_energy} RF); recharge before using"
+            )
+
+        # Equip staff onto hotbar
+        slot = staff.slot if staff.slot is not None else 0
+        if slot >= 9:
+            if not allow_swap:
+                raise SkillError(f"[ABORT: NOT_IN_HOTBAR] Travel Staff is in slot {slot}")
+            await self.equip(staff.item)
+            state = await self._state(radius=24, max_blocks=256, block_filter="travel")
+            staff = self._find_travel_staff(state) or staff
+            slot = staff.slot if staff.slot is not None else 0
+        if state.player is not None and state.player.held_slot != slot and 0 <= slot <= 8:
+            await self._act(ActionName.SELECT_HOTBAR, {"slot": slot})
+
+        norm_mode = str(mode).strip().lower()
+        target_anchor: BlockInfo | None = None
+        if pos is not None:
+            tx, ty, tz = float(pos[0]), float(pos[1]), float(pos[2])
+            await self._act(ActionName.LOOK_AT, {"pos": [tx + 0.5, ty + 0.5, tz + 0.5], "exact": True})
+            for blk in state.nearby_blocks:
+                if blk.pos == [int(math.floor(tx)), int(math.floor(ty)), int(math.floor(tz))]:
+                    if "travelanchor" in blk.block.lower() or "travel" in blk.display_name.lower():
+                        target_anchor = blk
+                    break
+        elif yaw is not None and pitch is not None:
+            await self._act(ActionName.LOOK_AT, {"yaw": float(yaw), "pitch": float(pitch), "exact": True})
+        elif norm_mode == "anchor":
+            anchors = [
+                blk
+                for blk in state.nearby_blocks
+                if ("travelanchor" in blk.block.lower() or "travel anchor" in blk.display_name.lower())
+                and (blk.dist is None or blk.dist >= 2.5)
+            ]
+            if not anchors:
+                raise SkillError("[ABORT: NO_TRAVEL_ANCHOR] no EnderIO Travel Anchor found within 24 blocks")
+            anchors.sort(key=lambda b: b.dist if b.dist is not None else 1e9)
+            target_anchor = anchors[0]
+            await self._act(
+                ActionName.LOOK_AT,
+                {"pos": [target_anchor.pos[0] + 0.5, target_anchor.pos[1] + 0.5, target_anchor.pos[2] + 0.5], "exact": True},
+            )
+
+        pos_before = list(state.player.pos) if state.player else [0.0, 0.0, 0.0]
+        energy_before = staff.energy_stored
+        if norm_mode == "blink":
+            use_sneak = True
+            resolved_mode = "blink"
+        elif norm_mode == "anchor":
+            use_sneak = False
+            resolved_mode = "anchor"
+        else:
+            crosshair_is_anchor = bool(
+                state.crosshair
+                and state.crosshair.block
+                and "travelanchor" in state.crosshair.block.lower()
+            )
+            use_sneak = not (target_anchor is not None or crosshair_is_anchor)
+            resolved_mode = "blink" if use_sneak else "anchor"
+
+        resp = await self._act(ActionName.USE_ITEM, {"ticks": 2, "release": True, "sneak": use_sneak})
+        if not resp.ok:
+            raise SkillError(f"[ABORT: TRAVEL] {self._error_text(resp)}")
+        if self.drop_delay:
+            await self._sleep(min(0.25, self.drop_delay))
+        after = await self._state(radius=8, max_blocks=64)
+        pos_after = list(after.player.pos) if after.player else pos_before
+        moved = round(distance3(pos_before, pos_after), 3)
+        after_staff = self._find_travel_staff(after)
+        return {
+            "ok": True,
+            "mode": resolved_mode,
+            "sneak": use_sneak,
+            "teleported": moved >= 1.2,
+            "movedDistance": moved,
+            "posBefore": [round(v, 3) for v in pos_before],
+            "posAfter": [round(v, 3) for v in pos_after],
+            "energyBefore": energy_before,
+            "energyAfter": after_staff.energy_stored if after_staff else None,
+            "targetAnchor": list(target_anchor.pos) if target_anchor else None,
+        }
+
+    async def explore_interact(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        *,
+        try_left_click: bool = True,
+        screenshot: bool = True,
+        sneak: bool = False,
+        close_after: bool = False,
+    ) -> dict[str, Any]:
+        """Human-like exploration loop for unknown blocks/devices:
+        approach -> look around/aim -> right-click -> observe GUI/block/chat delta ->
+        optional gentle 1-tick left-click probe -> optional screenshot confirmation.
+        """
+
+        state = await self._state(radius=12, max_blocks=300)
+        self._require_world(state)
+        self._require_active(state)
+        player = state.player
+        assert player is not None
+
+        chat_since_id = 0
+        try:
+            chat_init = await self.client.get_chat(limit=1)
+            chat_since_id = int(chat_init.get("latestId", 0))
+        except Exception:  # noqa: BLE001 - optional on older mocks
+            chat_since_id = 0
+
+        target_center = (float(x) + 0.5, float(y) + 0.5, float(z) + 0.5)
+        if distance3(player.pos, target_center) > 4.2:
+            await self.goto(x, y, z, range_=3.6)
+            state = await self._state(radius=8, max_blocks=256)
+
+        # Look around briefly / aim straight at target center to inspect crosshair & metadata
+        await self._act(ActionName.LOOK_AT, {"pos": list(target_center), "exact": True})
+        before = await self._state(radius=8, max_blocks=256)
+        blk_before = before.find_block([x, y, z])
+        gui_before_open = bool(before.open_gui and before.open_gui.is_open)
+        gui_before_cls = before.open_gui.gui_class if before.open_gui else None
+
+        # Step 1: Right-click probe
+        right_resp = await self._act(
+            ActionName.INTERACT_BLOCK,
+            {"pos": [int(x), int(y), int(z)], "sneak": bool(sneak)},
+        )
+        if self.drop_delay:
+            await self._sleep(min(0.25, self.drop_delay))
+        after_right = await self._state(radius=8, max_blocks=256)
+        blk_after_right = after_right.find_block([x, y, z])
+        gui_opened = bool(
+            after_right.open_gui
+            and after_right.open_gui.is_open
+            and (not gui_before_open or after_right.open_gui.gui_class != gui_before_cls)
+        )
+        block_changed_right = (
+            (blk_before.block if blk_before else None) != (blk_after_right.block if blk_after_right else None)
+            or (blk_before.meta if blk_before else None) != (blk_after_right.meta if blk_after_right else None)
+        )
+
+        new_chat: list[dict[str, Any]] = []
+        try:
+            chat_after = await self.client.get_chat(since_id=chat_since_id, limit=10)
+            new_chat = list(chat_after.get("messages") or [])
+            chat_since_id = int(chat_after.get("latestId", chat_since_id))
+        except Exception:  # noqa: BLE001
+            pass
+
+        # Step 2: Optional gentle 1-tick left-click probe if right-click produced no observable reaction
+        left_probed = False
+        left_delta: dict[str, Any] = {}
+        final_state = after_right
+        if (
+            try_left_click
+            and not gui_opened
+            and not block_changed_right
+            and not new_chat
+            and blk_after_right is not None
+        ):
+            left_probed = True
+            await self._avoid_mining_with_food(after_right)
+            left_resp = await self._act(
+                ActionName.MINE_BLOCK,
+                {"pos": [int(x), int(y), int(z)], "maxTicks": 1},
+            )
+            final_state = await self._state(radius=8, max_blocks=256)
+            blk_after_left = final_state.find_block([x, y, z])
+            left_chat: list[dict[str, Any]] = []
+            try:
+                c2 = await self.client.get_chat(since_id=chat_since_id, limit=10)
+                left_chat = list(c2.get("messages") or [])
+                new_chat.extend(left_chat)
+            except Exception:  # noqa: BLE001
+                pass
+            left_delta = {
+                "ok": left_resp.ok,
+                "blockChanged": (blk_after_right.block != (blk_after_left.block if blk_after_left else None))
+                or (blk_after_right.meta != (blk_after_left.meta if blk_after_left else None)),
+                "guiOpened": bool(final_state.open_gui and final_state.open_gui.is_open),
+                "chatCount": len(left_chat),
+            }
+
+        # Step 3: Optional screenshot for visual confirmation
+        shot_info: dict[str, Any] | None = None
+        if screenshot or gui_opened or (blk_before is None):
+            try:
+                shot = await self.screenshot(as_json=True)
+                if isinstance(shot, dict):
+                    shot_info = {
+                        "path": shot.get("path"),
+                        "latestPath": shot.get("latestPath"),
+                        "sha256": shot.get("sha256"),
+                    }
+            except Exception:  # noqa: BLE001 - screenshot failure shouldn't discard exploration data
+                shot_info = None
+
+        open_gui_summary: dict[str, Any] | None = None
+        if final_state.open_gui and final_state.open_gui.is_open:
+            open_gui_summary = {
+                "guiClass": final_state.open_gui.gui_class,
+                "screenClass": final_state.open_gui.screen_class,
+                "windowId": final_state.open_gui.window_id,
+                "slotCount": len(final_state.open_gui.container_slots),
+                "guiMeta": final_state.open_gui.gui_meta,
+            }
+            if close_after:
+                await self._act(ActionName.CLOSE_GUI, {})
+
+        return {
+            "ok": True,
+            "target": [int(x), int(y), int(z)],
+            "blockBefore": blk_before.model_dump(by_alias=True) if blk_before else None,
+            "blockAfter": (
+                final_state.find_block([x, y, z]).model_dump(by_alias=True)
+                if final_state.find_block([x, y, z])
+                else None
+            ),
+            "rightClick": {
+                "ok": right_resp.ok,
+                "guiOpened": gui_opened,
+                "blockChanged": block_changed_right,
+            },
+            "leftClickProbed": left_probed,
+            "leftClick": left_delta if left_probed else None,
+            "openGui": open_gui_summary,
+            "newChatMessages": new_chat,
+            "screenshot": shot_info,
+        }
+
+    async def ae2(
+        self,
+        action: str = "status",
+        *,
+        query: str | None = None,
+        screenshot: bool = False,
+        as_json: bool = False,
+    ) -> str | dict[str, Any]:
+        """Inspect or search an open Applied Energistics 2 GUI (Terminal / Pattern / CraftConfirm / CraftingStatus)."""
+
+        norm = str(action).strip().lower()
+        state = await self._state(radius=6, max_blocks=64)
+        self._require_world(state)
+
+        if norm == "search":
+            if not query:
+                raise SkillError("[ABORT: INVALID_QUERY] ae2 search requires --query <text>")
+            self._require_active(state)
+            resp = await self._act(
+                ActionName.OC_INPUT,
+                {"text": str(query), "enter": False, "waitTicks": 4},
+            )
+            if not resp.ok:
+                raise SkillError(f"[ABORT: AE2_SEARCH] {self._error_text(resp)}")
+            state = await self._state(radius=6, max_blocks=64)
+
+        open_gui = state.open_gui
+        ae2_meta = open_gui.ae2 if open_gui else None
+        shot_info: dict[str, Any] | None = None
+        if screenshot:
+            shot = await self.screenshot(as_json=True)
+            if isinstance(shot, dict):
+                shot_info = {"path": shot.get("path"), "latestPath": shot.get("latestPath")}
+
+        payload: dict[str, Any] = {
+            "ok": ae2_meta is not None,
+            "guiOpen": bool(open_gui and open_gui.is_open),
+            "guiClass": open_gui.gui_class if open_gui else None,
+            "ae2": ae2_meta,
+            "screenshot": shot_info,
+        }
+        if as_json:
+            return payload
+        if ae2_meta is None:
+            return f"AE2 GUI not open (current guiClass={payload['guiClass']})"
+        lines = [
+            f"AE2 GUI: kind={ae2_meta.get('guiKind', '?')} search={ae2_meta.get('searchText', '')!r} "
+            f"visible={ae2_meta.get('totalVisibleItems', '?')} storedTypes={ae2_meta.get('totalStoredTypes', '?')}"
+        ]
+        if ae2_meta.get("items"):
+            lines.append("  Items:")
+            for item in (ae2_meta["items"] or [])[:20]:
+                craft_tag = " [CRAFTABLE]" if item.get("craftable") else ""
+                lines.append(
+                    f"    - {item.get('displayName', item.get('item', '?'))} x{item.get('count', 0)}{craft_tag}"
+                )
+        if ae2_meta.get("craftConfirm"):
+            cc = ae2_meta["craftConfirm"]
+            lines.append(
+                f"  CraftConfirm: bytes={cc.get('bytesUsed', '?')}/{cc.get('cpuBytesAvail', '?')} "
+                f"noCPU={cc.get('noCPU', False)} err={cc.get('errorMessage', '')}"
+            )
+        if ae2_meta.get("missing"):
+            lines.append("  MISSING materials:")
+            for item in ae2_meta["missing"]:
+                lines.append(f"    ! {item.get('displayName', item.get('item', '?'))} x{item.get('count', 0)}")
+        if ae2_meta.get("craftingEntries"):
+            lines.append(f"  Crafting CPU (remainingOps={ae2_meta.get('remainingOperations', '?')}):")
+            for row in (ae2_meta["craftingEntries"] or [])[:20]:
+                lines.append(
+                    f"    - {row.get('displayName', '?')}: stored={row.get('storedAmount', 0)} "
+                    f"active={row.get('activeAmount', 0)} pending={row.get('pendingAmount', 0)}"
+                )
+        if shot_info and shot_info.get("path"):
+            lines.append(f"  Screenshot: {shot_info['path']}")
+        return "\n".join(lines)
+
+    async def oc(
+        self,
+        action: str = "read",
+        *,
+        text: str | None = None,
+        enter: bool = True,
+        wait_ticks: int = 8,
+        screenshot: bool = False,
+        as_json: bool = False,
+    ) -> str | dict[str, Any]:
+        """Read an open OpenComputers Screen/Case or inject commands/text/Ctrl+C via ``oc_input``."""
+
+        norm = str(action).strip().lower()
+        state = await self._state(radius=6, max_blocks=64)
+        self._require_world(state)
+
+        oc_meta: dict[str, Any] | None = None
+        input_result: dict[str, Any] | None = None
+        if norm == "read":
+            oc_meta = state.open_gui.oc if state.open_gui else None
+        elif norm in ("run", "type", "ctrlc"):
+            self._require_active(state)
+            params: dict[str, Any] = {"waitTicks": max(0, min(100, int(wait_ticks)))}
+            if norm == "ctrlc":
+                params["ctrlC"] = True
+                params["enter"] = False
+            else:
+                if not text:
+                    raise SkillError(f"[ABORT: INVALID_OC_INPUT] oc {norm} requires text")
+                params["text"] = str(text)
+                params["enter"] = bool(enter) if norm == "run" else False
+            resp = await self._act(ActionName.OC_INPUT, params)
+            if not resp.ok:
+                raise SkillError(f"[ABORT: OC_INPUT] {self._error_text(resp)}")
+            input_result = resp.data or {}
+            if isinstance(input_result.get("oc"), dict):
+                oc_meta = input_result["oc"]
+            else:
+                state = await self._state(radius=6, max_blocks=64)
+                oc_meta = state.open_gui.oc if state.open_gui else None
+        else:
+            raise SkillError(f"[ABORT: INVALID_OP] oc action must be read|run|type|ctrlc, got {action!r}")
+
+        shot_info: dict[str, Any] | None = None
+        if screenshot:
+            shot = await self.screenshot(as_json=True)
+            if isinstance(shot, dict):
+                shot_info = {"path": shot.get("path"), "latestPath": shot.get("latestPath")}
+
+        payload: dict[str, Any] = {
+            "ok": oc_meta is not None or input_result is not None,
+            "action": norm,
+            "oc": oc_meta,
+            "input": input_result,
+            "screenshot": shot_info,
+        }
+        if as_json:
+            return payload
+        if oc_meta is None:
+            return f"OpenComputers GUI not open (screenClass={state.open_gui.screen_class if state.open_gui else None})"
+        lines = [
+            f"OpenComputers GUI: kind={oc_meta.get('guiKind', '?')} "
+            f"size={oc_meta.get('width', '?')}x{oc_meta.get('height', '?')} "
+            f"hasKeyboard={oc_meta.get('hasKeyboard', '?')} power={oc_meta.get('powerState', '?')}"
+        ]
+        if oc_meta.get("computer"):
+            lines.append(f"  Computer: {oc_meta['computer']}")
+        if oc_meta.get("powerButton"):
+            lines.append(f"  PowerButton: {oc_meta['powerButton']}")
+        screen_lines = oc_meta.get("lines") or []
+        if screen_lines:
+            lines.append("--- OC Screen ---")
+            lines.extend(str(ln) for ln in screen_lines)
+            lines.append("-----------------")
+        if shot_info and shot_info.get("path"):
+            lines.append(f"Screenshot: {shot_info['path']}")
+        return "\n".join(lines)
+
     # -- survival, generic resource gathering, combat, GUI, triggers ----
 
     async def gather_block(
@@ -4863,13 +5523,21 @@ def render_help_text(topic: str | None = None) -> str:
   任务书进度与自主策略请使用独立模块 `quest_cli.py`（control vs strategy 分离）。
 
 常用命令速览:
-  status [--radius 16] [--json]               查看玩家位置、血量/饥饿、手持/副手/护甲、周边方块/掉落物、/ai 触发队列
-  help [topic]                                离线显示本操控说明与注意事项
+  intro [--json]                              拉取 Mod 内置结构化自说明文档 (GET /intro，新接入 Agent 必看)
+  status [--radius 16] [--json]               查看玩家位置、血量/饥饿、飞行能力、手持/副手/能量、周边方块与触发队列
+  help [topic]                                离线显示本操控说明与注意事项 (专题库见 ai-brain/skills/)
   resume / pause                              激活或暂停 AI 控制权 (游戏内按 F8 随时急停接管)
   screenshot [--output <path>] [--json]       OpenGL 原生截图 (每次落盘到 shots/view_*.png + 刷新 latest_view.png，返回 sha256)
+  chat_log [--since-id N] [--wakewords-only]  轮询客户端聊天环形缓冲 (含发送者与命中的呼唤词；WS 实时推送 CHAT_MESSAGE/WAKEWORD_TRIGGERED)
+  wakeword <list|add|remove> [word]           管理客户端多呼唤词配置 (同步游戏内 /gtnhai wakeword <add|remove|list>)
   recipe <query> [--mode crafting|usage] [--handler H] 查 NEI 配方与前置材料 (合成前必先查 NEI，严禁盲猜试错!)
   scan <filter> [--radius 24]                 按过滤器专项扫描方块 (如: gravel,clay,water,garden 或 ore)，不会被地下矿脉淹没
-  goto <x> <y> <z> [--range 3.5] [--sprint]   3D A* 避障寻路 (高草/花朵自动穿行，窄矿道优先轴向/阶梯步进，地下防截断)
+  flight <status|on|off|toggle>               查询或切换飞行状态 (原版能力包，适配无尽套/天使环等飞行装备)
+  goto <x> <y> <z> [--fly|--no-fly] [--range 3.5] 3D A* 避障寻路或 3D 自由飞行推进 (高草穿行、窄矿道步进、地下防截断)
+  travel [--mode auto|blink|anchor] [--pos X Y Z] [--min-energy 1000] EnderIO 旅行权杖机动 (前置检查 RF 能量；潜行瞬移/站立旅行锚)
+  explore_interact <x> <y> <z> [--no-left-click] 通用未知设备试探闭环 (走近->瞄准->右键->可选轻点左键->截图确认)
+  ae2 [status|search] [--query Q] [--screenshot] 读取打开的 AE2 终端/合成终端/样板终端/接口/CraftConfirm缺料与 CPU 进度
+  oc [read|run|type|ctrlc] [text] [--wait-ticks 8] 读取 OpenComputers 屏幕文本或注入指令/回车/Ctrl+C 调试脚本
   equip <axe|pickaxe|shovel|sword|hand|query> 智能挑选背包最强可用工具并切到快捷栏
   mine <x> <y> <z> [--no-auto-tool] [--pickup] 挖掘方块 (默认自动匹配最佳工具，严禁拿食物硬挖)
   chop_tree [--max-logs 16] [--radius 24]     砍整棵树 (护地形禁挖泥土、自动用可回收脚手架够高处树干并拆除+捡掉落)
@@ -4984,6 +5652,9 @@ def build_parser() -> Any:
     goto_sprint = goto.add_mutually_exclusive_group()
     goto_sprint.add_argument("--sprint", dest="sprint", action="store_const", const=True, default=None)
     goto_sprint.add_argument("--no-sprint", dest="sprint", action="store_const", const=False)
+    goto_fly = goto.add_mutually_exclusive_group()
+    goto_fly.add_argument("--fly", dest="fly", action="store_const", const=True, default=None)
+    goto_fly.add_argument("--no-fly", dest="fly", action="store_const", const=False)
     goto.add_argument("--json", action="store_true")
 
     chop = sub.add_parser("chop_tree", help="fell a whole tree and collect the drops")
@@ -5137,6 +5808,59 @@ def build_parser() -> Any:
     recipe_cmd.add_argument("--handler", default=None)
     recipe_cmd.add_argument("--limit", dest="max_recipes", type=int, default=8)
     recipe_cmd.add_argument("--json", action="store_true")
+
+    intro_cmd = sub.add_parser("intro", help="fetch built-in structured Mod Intro documentation (GET /intro)")
+    intro_cmd.add_argument("--json", action="store_true")
+
+    chat_log_cmd = sub.add_parser("chat_log", help="poll client-received chat history & wakeword matches")
+    chat_log_cmd.add_argument("--since-id", dest="since_id", type=int, default=None)
+    chat_log_cmd.add_argument("--limit", type=int, default=30)
+    chat_log_cmd.add_argument("--wakewords-only", dest="wakewords_only", action="store_true")
+    chat_log_cmd.add_argument("--json", action="store_true")
+
+    wake_cmd = sub.add_parser("wakeword", help="list/add/remove configured client wakewords")
+    wake_cmd.add_argument("wake_op", choices=("list", "add", "remove"), default="list", nargs="?")
+    wake_cmd.add_argument("word", nargs="?", default=None)
+    wake_cmd.add_argument("--json", action="store_true")
+
+    flight_cmd = sub.add_parser("flight", help="inspect or toggle player flight (requires allowFlying)")
+    flight_cmd.add_argument("flight_mode", choices=("status", "on", "off", "toggle"), default="status", nargs="?")
+    flight_cmd.add_argument("--json", action="store_true")
+
+    travel_cmd = sub.add_parser("travel", help="use EnderIO Staff of Traveling (blink or Travel Anchor) with RF check")
+    travel_cmd.add_argument("--mode", choices=("auto", "blink", "anchor"), default="auto")
+    travel_cmd.add_argument("--pos", nargs=3, type=float, metavar=("X", "Y", "Z"), default=None)
+    travel_cmd.add_argument("--yaw", type=float, default=None)
+    travel_cmd.add_argument("--pitch", type=float, default=None)
+    travel_cmd.add_argument("--min-energy", dest="min_energy", type=int, default=1000)
+    travel_cmd.add_argument("--json", action="store_true")
+
+    explore_cmd = sub.add_parser(
+        "explore_interact",
+        help="explore an unknown block/device: approach -> aim -> right-click -> optional left-click -> screenshot",
+    )
+    explore_cmd.add_argument("x", type=int)
+    explore_cmd.add_argument("y", type=int)
+    explore_cmd.add_argument("z", type=int)
+    explore_cmd.add_argument("--no-left-click", dest="try_left_click", action="store_false", default=True)
+    explore_cmd.add_argument("--no-screenshot", dest="screenshot", action="store_false", default=True)
+    explore_cmd.add_argument("--sneak", action="store_true")
+    explore_cmd.add_argument("--close-after", dest="close_after", action="store_true")
+    explore_cmd.add_argument("--json", action="store_true")
+
+    ae2_cmd = sub.add_parser("ae2", help="inspect or search open AE2 Terminal / CraftConfirm / CraftingStatus GUI")
+    ae2_cmd.add_argument("ae2_action", choices=("status", "search"), default="status", nargs="?")
+    ae2_cmd.add_argument("--query", default=None)
+    ae2_cmd.add_argument("--screenshot", action="store_true")
+    ae2_cmd.add_argument("--json", action="store_true")
+
+    oc_cmd = sub.add_parser("oc", help="read OpenComputers Screen/Case or inject commands/text/Ctrl+C")
+    oc_cmd.add_argument("oc_action", choices=("read", "run", "type", "ctrlc"), default="read", nargs="?")
+    oc_cmd.add_argument("text", nargs="?", default=None)
+    oc_cmd.add_argument("--no-enter", dest="enter", action="store_false", default=True)
+    oc_cmd.add_argument("--wait-ticks", dest="wait_ticks", type=int, default=8)
+    oc_cmd.add_argument("--screenshot", action="store_true")
+    oc_cmd.add_argument("--json", action="store_true")
     return parser
 
 
@@ -5192,6 +5916,7 @@ async def run_command(args: Any, skills: Skills) -> int:
             timeout=args.timeout,
             auto_resume=args.auto_resume,
             sprint=getattr(args, "sprint", None),
+            fly=getattr(args, "fly", None),
         )
         _print_result(result, as_json=as_json)
         return EXIT_OK
@@ -5276,6 +6001,69 @@ async def run_command(args: Any, skills: Skills) -> int:
             mode=args.mode,
             handler=args.handler,
             max_recipes=int(args.max_recipes),
+            as_json=as_json,
+        )
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "intro":
+        result = await skills.intro(as_json=as_json)
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "chat_log":
+        result = await skills.chat_log(
+            since_id=args.since_id,
+            limit=args.limit,
+            wakewords_only=bool(args.wakewords_only),
+            as_json=as_json,
+        )
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "wakeword":
+        result = await skills.wakeword(args.wake_op, args.word)
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "flight":
+        result = await skills.flight(args.flight_mode)
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "travel":
+        result = await skills.travel(
+            mode=args.mode,
+            pos=args.pos,
+            yaw=args.yaw,
+            pitch=args.pitch,
+            min_energy=int(args.min_energy),
+        )
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "explore_interact":
+        result = await skills.explore_interact(
+            args.x,
+            args.y,
+            args.z,
+            try_left_click=bool(args.try_left_click),
+            screenshot=bool(args.screenshot),
+            sneak=bool(args.sneak),
+            close_after=bool(args.close_after),
+        )
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "ae2":
+        result = await skills.ae2(
+            args.ae2_action,
+            query=args.query,
+            screenshot=bool(args.screenshot),
+            as_json=as_json,
+        )
+        _print_result(result, as_json=as_json)
+        return EXIT_OK
+    if command == "oc":
+        result = await skills.oc(
+            args.oc_action,
+            text=args.text,
+            enter=bool(args.enter),
+            wait_ticks=int(args.wait_ticks),
+            screenshot=bool(args.screenshot),
             as_json=as_json,
         )
         _print_result(result, as_json=as_json)

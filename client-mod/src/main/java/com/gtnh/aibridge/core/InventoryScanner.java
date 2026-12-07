@@ -109,7 +109,23 @@ public final class InventoryScanner {
             if (screen == null) {
                 openGui.add("screenClass", com.google.gson.JsonNull.INSTANCE);
             } else {
-                openGui.addProperty("screenClass", screen.getClass().getName());
+                String screenCls = screen.getClass().getName();
+                openGui.addProperty("screenClass", screenCls);
+                JsonObject screenMeta = BridgeJson.object();
+                screenMeta.addProperty("stationKind", ItemNbtInspector.classifyGuiStation(screenCls));
+                JsonObject ocInfo = OcGuiInspector.inspect(screen);
+                if (ocInfo != null) {
+                    screenMeta.add("oc", ocInfo);
+                    openGui.addProperty("isOpen", true);
+                    openGui.addProperty("guiClass", screenCls);
+                }
+                JsonObject ae2Info = Ae2GuiInspector.inspect(screen);
+                if (ae2Info != null) {
+                    screenMeta.add("ae2", ae2Info);
+                    openGui.addProperty("isOpen", true);
+                    openGui.addProperty("guiClass", screenCls);
+                }
+                openGui.add("guiMeta", screenMeta);
             }
             openGui.add("containerSlots", BridgeJson.array());
             return openGui;
@@ -178,6 +194,14 @@ public final class InventoryScanner {
         guiMeta.addProperty("phantomSlotCount", phantomSlotCount);
         if (isTinkersGui) {
             probeTinkersGuiFields(gui, guiMeta);
+        }
+        JsonObject ae2Info = Ae2GuiInspector.inspect(screen);
+        if (ae2Info != null) {
+            guiMeta.add("ae2", ae2Info);
+        }
+        JsonObject ocInfo = OcGuiInspector.inspect(screen);
+        if (ocInfo != null) {
+            guiMeta.add("oc", ocInfo);
         }
         openGui.add("guiMeta", guiMeta);
         openGui.add("containerSlots", containerSlots);
@@ -265,6 +289,7 @@ public final class InventoryScanner {
             item.addProperty("toolMaterial", material);
         }
         item.addProperty("hasNbt", stack.hasTagCompound());
+        addEnergyAndTravelMetadata(item, stack, registryId, tag);
         addForgeToolClasses(item, stack);
         if (tinkersHarvest != null) {
             ItemNbtInspector.inferTinkersToolClasses(
@@ -310,6 +335,35 @@ public final class InventoryScanner {
      * @param stack the stack, used by GTNH food subclasses that vary the heal amount per metadata / NBT
      * @return the hunger points restored, or {@code null} when the item refuses to answer
      */
+    private static void addEnergyAndTravelMetadata(
+            JsonObject item,
+            ItemStack stack,
+            String registryId,
+            NBTTagCompound tag) {
+        Item itemType = stack.getItem();
+        if (itemType != null) {
+            try {
+                java.lang.reflect.Method getStored = itemType.getClass().getMethod("getEnergyStored", ItemStack.class);
+                Object stored = getStored.invoke(itemType, stack);
+                if (stored instanceof Number) {
+                    item.addProperty("energyStored", ((Number) stored).longValue());
+                }
+            } catch (Throwable ignored) {
+                // not a CoFH IEnergyContainerItem
+            }
+            try {
+                java.lang.reflect.Method getMax = itemType.getClass().getMethod("getMaxEnergyStored", ItemStack.class);
+                Object max = getMax.invoke(itemType, stack);
+                if (max instanceof Number) {
+                    item.addProperty("maxEnergyStored", ((Number) max).longValue());
+                }
+            } catch (Throwable ignored) {
+                // not a CoFH IEnergyContainerItem
+            }
+        }
+        ItemNbtInspector.inspectEnergyNbt(tag, registryId, item);
+    }
+
     private static void addForgeToolClasses(JsonObject item, ItemStack stack) {
         JsonArray classes = BridgeJson.array();
         JsonObject levels = BridgeJson.object();

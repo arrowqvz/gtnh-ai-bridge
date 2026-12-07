@@ -97,7 +97,7 @@ public final class SlotOwnershipInspector {
 
     /**
      * @param slotObj container {@link Slot} or test stub
-     * @return {@code true} for ModularUI 1/2 phantom/ghost filter slots
+     * @return {@code true} for ModularUI 1/2 phantom/ghost filter slots and AE2 {@code SlotFake} variants
      */
     public static boolean isPhantomSlot(Object slotObj) {
         if (slotObj == null) {
@@ -108,7 +108,14 @@ public final class SlotOwnershipInspector {
             return ((Boolean) result).booleanValue();
         }
         Object field = readField(slotObj, "phantom");
-        return field instanceof Boolean && ((Boolean) field).booleanValue();
+        if (field instanceof Boolean && ((Boolean) field).booleanValue()) {
+            return true;
+        }
+        String name = slotObj.getClass().getName().toLowerCase(Locale.ROOT);
+        return name.contains("slotfake")
+                || name.contains("slotpatternterm")
+                || name.contains("phantomslot")
+                || name.contains("ghostslot");
     }
 
     /**

@@ -33,6 +33,10 @@ public final class BridgeJson {
     public static final String EVENT_BRIDGE_HELLO = "BRIDGE_HELLO";
     /** Event pushed when the player sends an in-game /ai command (1.3.0). */
     public static final String EVENT_IN_GAME_TRIGGER = "IN_GAME_TRIGGER";
+    /** Event pushed whenever the client receives a chat/system message (1.4.0). */
+    public static final String EVENT_CHAT_MESSAGE = "CHAT_MESSAGE";
+    /** Event pushed when an incoming chat message matches a configured client wakeword (1.4.0). */
+    public static final String EVENT_WAKEWORD_TRIGGERED = "WAKEWORD_TRIGGERED";
 
     private BridgeJson() {}
 
@@ -256,6 +260,27 @@ public final class BridgeJson {
      * @return the event document
      */
     public static JsonObject event(String event, boolean paused, PauseReason pauseReason, String detail, long tick) {
+        return eventWithData(event, paused, pauseReason, detail, tick, null);
+    }
+
+    /**
+     * Builds an unsolicited event document with an optional structured {@code data} object (1.4.0).
+     *
+     * @param event event name
+     * @param paused current pause flag
+     * @param pauseReason current pause reason
+     * @param detail free form detail
+     * @param tick monotonic client tick
+     * @param data optional structured event payload
+     * @return the event document
+     */
+    public static JsonObject eventWithData(
+            String event,
+            boolean paused,
+            PauseReason pauseReason,
+            String detail,
+            long tick,
+            JsonObject data) {
         JsonObject document = object();
         document.addProperty("type", TYPE_EVENT);
         document.addProperty("event", event);
@@ -265,6 +290,9 @@ public final class BridgeJson {
             document.addProperty("detail", detail);
         }
         document.addProperty("tick", tick);
+        if (data != null) {
+            document.add("data", data);
+        }
         return document;
     }
 }

@@ -54,8 +54,12 @@ def test_v110_enum_members():
     assert ActionName.SCREENSHOT.value == "screenshot"
     assert ActionName.QUEST_ACTION.value == "quest_action"
     assert ActionName.SEND_CHAT.value == "send_chat"
+    assert ActionName.SET_FLIGHT.value == "set_flight"
+    assert ActionName.OC_INPUT.value == "oc_input"
     assert Command.GET_RECIPES.value == "get_recipes"
-    assert len(ActionName) == 16
+    assert Command.GET_INTRO.value == "get_intro"
+    assert Command.GET_CHAT.value == "get_chat"
+    assert len(ActionName) == 18
 
 
 def test_item_food_fields_and_defaults():

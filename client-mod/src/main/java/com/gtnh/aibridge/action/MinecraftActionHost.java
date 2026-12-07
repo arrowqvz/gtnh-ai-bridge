@@ -706,6 +706,87 @@ public final class MinecraftActionHost implements ActionHost {
         return out;
     }
 
+    @Override
+    public JsonObject setFlight(boolean flying) {
+        EntityPlayer player = this.mc.thePlayer;
+        if (player == null || this.mc.theWorld == null) {
+            throw ActionFailureException.executionError("player/world is not available");
+        }
+        boolean allowFlying = player.capabilities != null && player.capabilities.allowFlying;
+        boolean wasFlying = player.capabilities != null && player.capabilities.isFlying;
+        if (flying && !allowFlying) {
+            throw ActionFailureException.executionError(
+                    "player does not have allowFlying capability (equip flight gear or enable flight first)");
+        }
+        if (player.capabilities != null) {
+            player.capabilities.isFlying = flying;
+            player.sendPlayerAbilities();
+            if (flying && player.onGround) {
+                player.motionY = Math.max(player.motionY, 0.42D);
+                player.onGround = false;
+            }
+        }
+        JsonObject out = BridgeJson.object();
+        out.addProperty("allowFlying", allowFlying);
+        out.addProperty("wasFlying", wasFlying);
+        out.addProperty("isFlying", player.capabilities != null && player.capabilities.isFlying);
+        out.addProperty("onGround", player.onGround);
+        return out;
+    }
+
+    @Override
+    public JsonObject ocInput(String text, boolean enter, boolean ctrlC, Integer keyCode) {
+        GuiScreen screen = this.mc.currentScreen;
+        if (screen == null) {
+            throw ActionFailureException.executionError("no GUI screen is open");
+        }
+        EntityPlayer player = this.mc.thePlayer;
+        boolean usedOcBuffer = com.gtnh.aibridge.core.OcGuiInspector.dispatchToTextBuffer(
+                screen, player, text, enter, ctrlC, keyCode);
+        if (!usedOcBuffer) {
+            // Fallback for non-OC text screens (e.g. AE2 search box or standard GuiTextField)
+            if (text != null) {
+                for (int i = 0; i < text.length(); i++) {
+                    char ch = text.charAt(i);
+                    invokeGuiMethod(screen, "keyTyped", "func_73869_a",
+                            new Class<?>[] { char.class, int.class },
+                            new Object[] { Character.valueOf(ch), Integer.valueOf(0) });
+                }
+            }
+            if (enter) {
+                invokeGuiMethod(screen, "keyTyped", "func_73869_a",
+                        new Class<?>[] { char.class, int.class },
+                        new Object[] { Character.valueOf('\r'),
+                                Integer.valueOf(com.gtnh.aibridge.core.OcGuiInspector.KEY_RETURN) });
+            }
+            if (keyCode != null) {
+                char ch = keyCode.intValue() == com.gtnh.aibridge.core.OcGuiInspector.KEY_RETURN ? '\r' : '\0';
+                invokeGuiMethod(screen, "keyTyped", "func_73869_a",
+                        new Class<?>[] { char.class, int.class },
+                        new Object[] { Character.valueOf(ch), keyCode });
+            }
+        }
+        JsonObject out = BridgeJson.object();
+        out.addProperty("sent", true);
+        out.addProperty("usedOcBuffer", usedOcBuffer);
+        out.addProperty("screenClass", screen.getClass().getName());
+        if (text != null) {
+            out.addProperty("text", text);
+        }
+        out.addProperty("enter", enter);
+        out.addProperty("ctrlC", ctrlC);
+        if (keyCode != null) {
+            out.addProperty("keyCode", keyCode.intValue());
+        }
+        return out;
+    }
+
+    @Override
+    public JsonObject readOcScreen() {
+        GuiScreen screen = this.mc.currentScreen;
+        return screen == null ? null : com.gtnh.aibridge.core.OcGuiInspector.inspect(screen);
+    }
+
     /**
      * @return the wrapped Minecraft client
      */

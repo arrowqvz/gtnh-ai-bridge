@@ -258,7 +258,7 @@ class FakeSkillClient:
         self.cursor: dict[str, Any] | None = dict(cursor) if cursor else None
 
         self.gui_kind: str | None = None
-        if self.state.get("openGui", {}).get("isOpen"):
+        if self.state.get("openGui", {}).get("isOpen") and self.state["openGui"].get("guiMeta") is None:
             gui_class = str(self.state["openGui"].get("guiClass") or "").lower()
             self.gui_kind = "table" if "crafting" in gui_class else "inventory"
         self.grid: dict[int, dict[str, Any]] = {}
@@ -271,6 +271,15 @@ class FakeSkillClient:
         self.mined: list[tuple[int, int, int]] = []
         self.sent_chats: list[str] = []
         self.recipe_catalog: dict[str, dict[str, Any]] = {}
+        self.chat_messages: list[dict[str, Any]] = []
+        self.wakewords: list[str] = ["@ai", "gtnhai"]
+        self.oc_inputs: list[dict[str, Any]] = []
+        self.custom_open_gui: dict[str, Any] | None = (
+            copy.deepcopy(self.state["openGui"])
+            if self.state.get("openGui", {}).get("isOpen")
+            and self.state["openGui"].get("guiMeta") is not None
+            else None
+        )
         self.fail_next: list[tuple[str, str, str]] = []
         self.out_of_reach_first: set[str] = set()
         self._hurt_after: int | None = None
@@ -423,6 +432,61 @@ class FakeSkillClient:
             ],
         }
 
+    async def get_intro(self, *, timeout: float | None = None) -> dict[str, Any]:
+        return {
+            "mod": "gtnhaibridge",
+            "version": "1.4.0",
+            "architecture": "100% pure client-side Forge 1.7.10 mod",
+            "summary": "Local loopback bridge",
+            "wakewords": list(self.wakewords),
+            "prohibitions": ["Check NEI before craft", "Check Staff of Traveling RF before use"],
+            "tips": ["Use explore_interact for unknown blocks", "Use goto --fly with flight gear"],
+        }
+
+    async def get_chat(
+        self,
+        *,
+        since_id: int | None = None,
+        limit: int = 30,
+        wakewords_only: bool = False,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        min_id = int(since_id or 0)
+        matched = [
+            copy.deepcopy(m)
+            for m in self.chat_messages
+            if int(m.get("id", 0)) > min_id and (not wakewords_only or bool(m.get("matchedWakewords")))
+        ][-max(1, int(limit)) :]
+        latest = max((int(m.get("id", 0)) for m in self.chat_messages), default=0)
+        return {
+            "count": len(matched),
+            "bufferedCount": len(self.chat_messages),
+            "latestId": latest,
+            "wakewords": list(self.wakewords),
+            "messages": matched,
+        }
+
+    async def get_wakewords(self, *, timeout: float | None = None) -> dict[str, Any]:
+        return {"count": len(self.wakewords), "wakewords": list(self.wakewords)}
+
+    async def manage_wakewords(
+        self,
+        op: str,
+        word: str | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        changed = False
+        if op == "add" and word:
+            if word.lower() not in [w.lower() for w in self.wakewords]:
+                self.wakewords.append(word)
+                changed = True
+        elif op in ("remove", "del", "rm") and word:
+            before = len(self.wakewords)
+            self.wakewords = [w for w in self.wakewords if w.lower() != word.lower()]
+            changed = len(self.wakewords) != before
+        return {"op": op, "changed": changed, "count": len(self.wakewords), "wakewords": list(self.wakewords)}
+
     async def set_paused(self, paused: bool, *, timeout: float | None = None) -> dict[str, Any]:
         self.paused_calls.append(bool(paused))
         self.set_paused_state(
@@ -569,6 +633,47 @@ class FakeSkillClient:
                 }
             )
 
+        if name == "set_flight":
+            player = self.state["player"]
+            wanted = bool(raw.get("flying"))
+            if wanted and not bool(player.get("allowFlying", False)):
+                return self._error("EXECUTION_ERROR", "player cannot fly")
+            was = bool(player.get("isFlying", False))
+            player["isFlying"] = wanted
+            player["onGround"] = not wanted
+            if wanted:
+                player["pos"][1] = float(player["pos"][1]) + 0.6
+            return self._ok(
+                {
+                    "allowFlying": bool(player.get("allowFlying", False)),
+                    "wasFlying": was,
+                    "isFlying": wanted,
+                    "onGround": player["onGround"],
+                }
+            )
+
+        if name == "oc_input":
+            self.oc_inputs.append(dict(raw))
+            oc_meta = None
+            if self.custom_open_gui and isinstance(self.custom_open_gui.get("guiMeta"), dict):
+                gm = self.custom_open_gui["guiMeta"]
+                if isinstance(gm.get("oc"), dict):
+                    oc_meta = gm["oc"]
+                    text = str(raw.get("text") or "")
+                    if raw.get("ctrlC"):
+                        oc_meta.setdefault("lines", []).append("^C")
+                    elif text:
+                        oc_meta.setdefault("lines", []).append(f"# {text}")
+                        oc_meta["lines"].append("ok")
+                    oc_meta["lineCount"] = len(oc_meta.get("lines") or [])
+                    oc_meta["text"] = "\n".join(oc_meta.get("lines") or [])
+                elif isinstance(gm.get("ae2"), dict) and raw.get("text"):
+                    gm["ae2"]["searchText"] = str(raw.get("text"))
+            res = {"sent": True, "usedOcBuffer": oc_meta is not None}
+            if oc_meta is not None:
+                res["oc"] = copy.deepcopy(oc_meta)
+            return self._ok(res)
+
         if name == "window_click":
             return self._window_click(raw)
 
@@ -605,10 +710,21 @@ class FakeSkillClient:
 
     def _move(self, params: Mapping[str, Any]) -> None:
         direction = str(params.get("direction", "forward"))
-        if self.stuck or direction in ("sneak",):
+        if self.stuck:
             return
-        yaw = math.radians(float(self.state["player"].get("yaw", 0.0)))
+        player = self.state["player"]
+        flying = bool(player.get("isFlying", False))
+        if direction == "sneak" and not flying:
+            return
+        yaw = math.radians(float(player.get("yaw", 0.0)))
         forward = (-math.sin(yaw), math.cos(yaw))
+        position = player["pos"]
+        if flying and direction == "jump":
+            position[1] = float(position[1]) + self.speed * 1.4
+            return
+        if flying and direction == "sneak":
+            position[1] = float(position[1]) - self.speed * 1.4
+            return
         if direction == "back":
             dx, dz = -forward[0], -forward[1]
         elif direction == "left":
@@ -617,10 +733,14 @@ class FakeSkillClient:
             dx, dz = -forward[1], forward[0]
         else:  # forward / sprint / jump
             dx, dz = forward
-        speed = self.speed * (1.5 if direction == "sprint" else 1.0)
-        position = self.state["player"]["pos"]
+        speed = self.speed * (1.5 if direction == "sprint" or params.get("sprint") else 1.0)
         position[0] = float(position[0]) + dx * speed
         position[2] = float(position[2]) + dz * speed
+        if flying:
+            if params.get("jump"):
+                position[1] = float(position[1]) + self.speed * 1.2
+            elif params.get("sneak"):
+                position[1] = float(position[1]) - self.speed * 1.2
 
     # -- GUI -------------------------------------------------------------
 
@@ -1052,6 +1172,15 @@ class FakeSkillClient:
                 item["lunchbagContents"] = contents
                 item["isFood"] = bool(contents)
             return self._ok({"used": True})
+        if item.get("isTravelStaff") or "travelstaff" in str(item.get("item", "")).lower():
+            player = self.state["player"]
+            yaw = math.radians(float(player.get("yaw", 0.0)))
+            dist = 8.0 if params.get("sneak") else 12.0
+            player["pos"][0] = float(player["pos"][0]) - math.sin(yaw) * dist
+            player["pos"][2] = float(player["pos"][2]) + math.cos(yaw) * dist
+            if item.get("energyStored") is not None:
+                item["energyStored"] = max(0, int(item["energyStored"]) - 1500)
+            return self._ok({"used": True, "sneak": bool(params.get("sneak", False))})
         count = int(item.get("count", 1))
         if count > 1:
             item["count"] = count - 1
@@ -1074,6 +1203,9 @@ class FakeSkillClient:
                 _strip_slot(self.cursor) if self.cursor is not None else None
             )
         if self.gui_kind is None:
+            if self.custom_open_gui is not None:
+                self.state["openGui"] = copy.deepcopy(self.custom_open_gui)
+                return
             self.state["openGui"] = {
                 "isOpen": False,
                 "windowId": None,

@@ -54,7 +54,9 @@ public class ActionRegistryTest {
                         "gui_click",
                         "attack_entity",
                         "quest_action",
-                        "send_chat"),
+                        "send_chat",
+                        "set_flight",
+                        "oc_input"),
                 ActionRegistry.IMPLEMENTED_ACTIONS);
     }
 
@@ -145,6 +147,16 @@ public class ActionRegistryTest {
         ITickAction chat = ActionRegistry.create("send_chat", paramsWith("message", "/home"), host);
         assertTrue(chat instanceof SendChatAction);
         assertEquals("send_chat", chat.name());
+
+        JsonObject flyParams = new JsonObject();
+        flyParams.addProperty("flying", true);
+        ITickAction flight = ActionRegistry.create("set_flight", flyParams, host);
+        assertTrue(flight instanceof SetFlightAction);
+        assertEquals("set_flight", flight.name());
+
+        ITickAction oc = ActionRegistry.create("oc_input", paramsWith("text", "ls"), host);
+        assertTrue(oc instanceof OcInputAction);
+        assertEquals("oc_input", oc.name());
     }
 
     @Test

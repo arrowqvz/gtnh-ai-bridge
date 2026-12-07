@@ -330,6 +330,8 @@ def _check_action_models() -> tuple[bool, str]:
         ActionName.ATTACK_ENTITY: {"maxRange": 4.0},
         ActionName.QUEST_ACTION: {"op": "claim", "questId": "AAAAAAAAAAAAAAAAAAAAAA=="},
         ActionName.SEND_CHAT: {"message": "/home"},
+        ActionName.SET_FLIGHT: {"flying": True},
+        ActionName.OC_INPUT: {"text": "ls", "enter": True},
         ActionName.STOP_ALL: {"reason": "self-check"},
     }
     problems: list[str] = []

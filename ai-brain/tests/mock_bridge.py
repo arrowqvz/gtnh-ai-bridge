@@ -242,6 +242,36 @@ class MockBridgeServer:
         if cmd == "action":
             return self._action(payload)
 
+        if cmd == "get_intro":
+            return {
+                "type": "response",
+                "reqId": req_id,
+                "ok": True,
+                "paused": self.paused,
+                "pauseReason": self.reason.value,
+                "data": {"mod": "gtnhaibridge", "version": "1.4.0", "wakewords": ["@ai", "gtnhai"]},
+            }
+
+        if cmd == "get_chat":
+            return {
+                "type": "response",
+                "reqId": req_id,
+                "ok": True,
+                "paused": self.paused,
+                "pauseReason": self.reason.value,
+                "data": {"count": 0, "latestId": 0, "wakewords": ["@ai", "gtnhai"], "messages": []},
+            }
+
+        if cmd in ("get_wakewords", "manage_wakewords"):
+            return {
+                "type": "response",
+                "reqId": req_id,
+                "ok": True,
+                "paused": self.paused,
+                "pauseReason": self.reason.value,
+                "data": {"count": 2, "wakewords": ["@ai", "gtnhai"]},
+            }
+
         return error_response(
             req_id,
             "UNKNOWN_COMMAND",

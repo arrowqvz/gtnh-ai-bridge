@@ -40,12 +40,13 @@ public final class BlockClassifier {
     public static final int TIER_TERRAIN = 2;
 
     /** Registry id prefixes that always count as interactive (§5.3.2). */
-    private static final String[] INTERACTIVE_PREFIXES = { "gregtech:", "ic2:", "appliedenergistics2:", "enderio:",
-            "thermalexpansion:", "railcraft:", "gt.block" };
+    private static final String[] INTERACTIVE_PREFIXES = { "gregtech:", "ic2:", "appliedenergistics2:", "ae2fc:",
+            "enderio:", "opencomputers:", "thermalexpansion:", "railcraft:", "gt.block" };
 
     /** Whole-word keywords that mark a block as interactive (§5.3.2). */
     private static final String[] INTERACTIVE_WORDS = { "crafting_table", "workbench", "chest", "furnace", "machine",
-            "ore", "anvil", "bed", "hopper", "barrel", "crate", "tank", "hatch", "bus", "cable", "pipe" };
+            "ore", "anvil", "bed", "hopper", "barrel", "crate", "tank", "hatch", "bus", "cable", "pipe",
+            "travelanchor", "travel_anchor", "screen", "computer", "terminal" };
 
     /** Whole-word keywords that mark a block as mundane terrain (§5.3.2). */
     private static final String[] TERRAIN_WORDS = { "stone", "dirt", "grass", "cobblestone", "gravel", "sand",
